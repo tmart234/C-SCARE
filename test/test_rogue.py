@@ -11,7 +11,7 @@ import pytest
 
 from c_scare import RawSCP
 from c_scare.scapy_dicom import DICOM, A_ASSOCIATE_RJ, A_ABORT
-from scapy.packet import raw
+from scapy.compat import raw
 
 pytest.importorskip('pynetdicom')
 

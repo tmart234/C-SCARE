@@ -11,6 +11,7 @@ Subcommands:
     rogue    - SCU/client fuzzing: run a rogue DICOM SCP that feeds
                malformed responses to a connecting client
     corpus   - generate a seed corpus (.dcm/.bin) for AFL++/AFLNet
+    media    - build, inspect, or mutate a logical DICOM File-set
     greybox  - grey-box bridge: launch an AFL++/AFLNet harness, or
                triage its crashes into a SARIF report
 
@@ -29,10 +30,13 @@ import sys
 import os
 import argparse
 import datetime as dt
+import json
+import hashlib
 import time
 import re
-from typing import List, Optional
+from typing import List, NamedTuple, Optional, Tuple
 import tempfile
+import uuid
 
 # Import attack modules
 try:
@@ -40,10 +44,14 @@ try:
         ParserAttacks, ProtocolAttacks, MemoryAttacks, LogicAttacks,
         StorageSCPAbuseAttacks, CommandInjectionAttacks,
         PathTraversalAttacks, StateMachineAttacks, CVEAttacks,
+        FuzzerRegressionAttacks,
         NegotiationAttacks, DimseNAttacks,
-        ProtocolFuzzer, AttackResult, SCAPY_AVAILABLE,
+        ProtocolFuzzer, SCAPY_AVAILABLE,
         DICM_PREFIX, EXPLICIT_VR_LE_UID,
         part10_file, standard_file_meta,
+    )
+    from .results import (
+        AttackResult, AttackVerdict, print_banner, print_result, write_sarif,
     )
     from . import client, deliver, transport
     from . import carrier as carrier_mod
@@ -59,10 +67,14 @@ except ImportError:
         ParserAttacks, ProtocolAttacks, MemoryAttacks, LogicAttacks,
         StorageSCPAbuseAttacks, CommandInjectionAttacks,
         PathTraversalAttacks, StateMachineAttacks, CVEAttacks,
+        FuzzerRegressionAttacks,
         NegotiationAttacks, DimseNAttacks,
-        ProtocolFuzzer, AttackResult, SCAPY_AVAILABLE,
+        ProtocolFuzzer, SCAPY_AVAILABLE,
         DICM_PREFIX, EXPLICIT_VR_LE_UID,
         part10_file, standard_file_meta,
+    )
+    from results import (
+        AttackResult, AttackVerdict, print_banner, print_result, write_sarif,
     )
     import client
     import deliver
@@ -79,6 +91,11 @@ except ImportError:
 __all__ = ['main', 'run_command', 'write_sarif']
 
 SANITIZER_FLUSH_DELAY = 0.3
+DEFAULT_CSTORE_VOLUME_SLICES = 3
+_TAG_STUDY_INSTANCE_UID = 0x0020000D
+_TAG_SERIES_INSTANCE_UID = 0x0020000E
+_TAG_PATIENT_NAME = 0x00100010
+_TAG_PATIENT_ID = 0x00100020
 
 # What each C-STORE failure reason means for an operator staring at a red
 # smoke test. Every one of these used to print as "association/C-STORE
@@ -125,7 +142,7 @@ def _get_process(args):
 # association, not be dropped raw on the listening port.
 DATASET_CATEGORIES = frozenset({
     'parser', 'memory', 'logic', 'storage_abuse',
-    'path_traversal', 'command_injection',
+    'path_traversal', 'command_injection', 'fuzzer_regression',
 })
 
 # Categories that can degrade the target's availability rather than just probe
@@ -271,24 +288,429 @@ def _sequence_expectations(steps: List[bytes]) -> List[bool]:
     return expectations
 
 
+class CStoreCarrierSelection(NamedTuple):
+    """The file or directory-backed carriers used for C-STORE delivery."""
+
+    path: str
+    carriers: Tuple[Carrier, ...]
+    series_key: Optional[Tuple[str, ...]] = None
+    source_slices: int = 1
+    min_slices: int = 1
+    window: str = 'middle'
+    filters: Tuple[Tuple[str, str], ...] = ()
+
+    @property
+    def primary(self) -> Carrier:
+        return self.carriers[0]
+
+    @property
+    def is_volume(self) -> bool:
+        return len(self.carriers) > 1
+
+
+def _series_sort_key(item) -> tuple:
+    _path, _group_key, meta = item
+    if meta.get('image_position_z') is not None:
+        return (0, meta['image_position_z'])
+    if meta.get('slice_location') is not None:
+        return (1, meta['slice_location'])
+    if meta.get('instance_number') is not None:
+        return (2, meta['instance_number'])
+    return (3, meta['path'])
+
+
+def _read_series_meta(path: str):
+    try:
+        import pydicom
+        dataset = pydicom.dcmread(path, stop_before_pixels=True)
+    except Exception:
+        return None
+
+    def _text(name: str) -> str:
+        return str(getattr(dataset, name, '') or '').strip()
+
+    def _float_value(name: str):
+        value = getattr(dataset, name, None)
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    image_position_z = None
+    position = getattr(dataset, 'ImagePositionPatient', None)
+    if position is not None and len(position) >= 3:
+        try:
+            image_position_z = float(position[2])
+        except (TypeError, ValueError):
+            image_position_z = None
+    try:
+        instance_number = int(getattr(dataset, 'InstanceNumber'))
+    except (TypeError, ValueError):
+        instance_number = None
+
+    transfer_syntax = str(getattr(dataset.file_meta, 'TransferSyntaxUID', '') or '')
+    image_orientation = getattr(dataset, 'ImageOrientationPatient', None)
+    meta = {
+        'path': path,
+        'study_uid': _text('StudyInstanceUID'),
+        'series_uid': _text('SeriesInstanceUID'),
+        'study_description': _text('StudyDescription'),
+        'series_description': _text('SeriesDescription'),
+        'series_number': _text('SeriesNumber'),
+        'modality': _text('Modality'),
+        'sop_class_uid': _text('SOPClassUID'),
+        'transfer_syntax': transfer_syntax,
+        'rows': _text('Rows'),
+        'columns': _text('Columns'),
+        'samples_per_pixel': _text('SamplesPerPixel'),
+        'bits_allocated': _text('BitsAllocated'),
+        'photometric': _text('PhotometricInterpretation'),
+        'image_orientation': '\\'.join(str(v) for v in image_orientation or ()),
+        'image_position_z': image_position_z,
+        'slice_location': _float_value('SliceLocation'),
+        'instance_number': instance_number,
+    }
+    if not (meta['study_uid'] and meta['series_uid'] and meta['sop_class_uid']):
+        return None
+    if not (meta['rows'] and meta['columns']):
+        return None
+    return meta
+
+
+def _select_volume_window(items, requested_slices: int, window: str):
+    if requested_slices >= len(items):
+        return items
+    if window == 'first':
+        start = 0
+    elif window == 'last':
+        start = len(items) - requested_slices
+    else:
+        start = (len(items) - requested_slices) // 2
+    return items[start:start + requested_slices]
+
+
+def _series_group_key(meta) -> Tuple[str, ...]:
+    return (
+        meta['study_uid'], meta['series_uid'], meta['sop_class_uid'],
+        meta['transfer_syntax'], meta['rows'], meta['columns'],
+        meta['samples_per_pixel'], meta['bits_allocated'],
+        meta['photometric'], meta['image_orientation'],
+    )
+
+
+def _cstore_series_filters(args) -> Tuple[Tuple[str, str], ...]:
+    pairs = []
+    for attr, key in (
+            ('cstore_study_uid', 'study_uid'),
+            ('cstore_series_uid', 'series_uid'),
+            ('cstore_modality', 'modality'),
+            ('cstore_sop_class', 'sop_class_uid')):
+        value = str(getattr(args, attr, '') or '').strip()
+        if value:
+            pairs.append((key, value))
+    return tuple(pairs)
+
+
+def _series_matches_filters(meta, filters: Tuple[Tuple[str, str], ...]) -> bool:
+    for key, wanted in filters:
+        value = str(meta.get(key, '') or '').strip()
+        if key == 'modality':
+            if value.upper() != wanted.upper():
+                return False
+        elif value != wanted:
+            return False
+    return True
+
+
+def _discover_cstore_series(directory: str, filters: Tuple[Tuple[str, str], ...] = ()):
+    groups = {}
+    for root, _dirs, files in os.walk(directory):
+        for name in files:
+            if not name.lower().endswith('.dcm'):
+                continue
+            path = os.path.abspath(os.path.join(root, name))
+            meta = _read_series_meta(path)
+            if meta is None or not _series_matches_filters(meta, filters):
+                continue
+            key = _series_group_key(meta)
+            groups.setdefault(key, []).append((path, key, meta))
+    return sorted(
+        ((key, sorted(items, key=_series_sort_key))
+         for key, items in groups.items()),
+        key=lambda pair: (-len(pair[1]), pair[0]))
+
+
+def _print_cstore_series(args) -> int:
+    path = getattr(args, 'cstore_file', None)
+    if not path:
+        print("ERROR: --cstore-list-series requires --cstore-file DIR")
+        return 1
+    path = os.path.abspath(os.fspath(path))
+    if not os.path.isdir(path):
+        try:
+            carrier = Carrier.from_file(path)
+        except CarrierError as exc:
+            print(f"ERROR: --cstore-file: {exc}")
+            return 1
+        print(f"Single carrier file: {path}")
+        print(f"  SOP Class: {carrier.sop_class_uid or '(unknown)'}")
+        print(f"  SOP Instance: {carrier.sop_instance_uid or '(unknown)'}")
+        print(f"  Transfer Syntax: {carrier.transfer_syntax or '(unknown)'}")
+        return 0
+
+    filters = _cstore_series_filters(args)
+    discovered = _discover_cstore_series(path, filters)
+    if not discovered:
+        suffix = '' if not filters else f' matching {dict(filters)}'
+        print(f"ERROR: no readable DICOM series{suffix} under {path}")
+        return 1
+
+    required_slices = max(_cstore_volume_slices(args), _cstore_min_volume_slices(args))
+    print(f"C-STORE carrier series under: {path}")
+    if filters:
+        print(f"Filters: {dict(filters)}")
+    print(f"Required homogeneous source slices: {required_slices}")
+    for index, (key, items) in enumerate(discovered, 1):
+        meta = items[0][2]
+        status = 'OK' if len(items) >= required_slices else 'TOO-SHORT'
+        print(f"{index:02d}. {status} slices={len(items)} "
+              f"modality={meta.get('modality') or '?'} "
+              f"rows={meta.get('rows') or '?'} cols={meta.get('columns') or '?'}")
+        print(f"    Study: {key[0]}")
+        print(f"    Series: {key[1]}")
+        if meta.get('series_description'):
+            print(f"    Series Description: {meta['series_description']}")
+        print(f"    SOP Class: {key[2]}")
+        print(f"    Transfer Syntax: {key[3]}")
+        print(f"    First file: {items[0][0]}")
+    return 0
+
+
+def _select_cstore_series(directory: str, requested_slices: int,
+                          min_slices: int, window: str,
+                          filters: Tuple[Tuple[str, str], ...] = ()) -> CStoreCarrierSelection:
+    discovered = _discover_cstore_series(directory, filters)
+    if not discovered:
+        suffix = '' if not filters else f' matching {dict(filters)}'
+        raise CarrierError(f'{directory} contains no readable DICOM series{suffix}')
+
+    required_slices = max(requested_slices, min_slices)
+    viable = [(key, items)
+              for key, items in discovered
+              if len(items) >= required_slices]
+    if not viable:
+        largest = max(len(items) for _key, items in discovered)
+        raise CarrierError(
+            f'{directory} contains no DICOM series with at least '
+            f'{required_slices} homogeneous slices (largest has {largest})')
+
+    key, items = viable[0]
+    selected = _select_volume_window(items, requested_slices, window)
+    carriers = tuple(Carrier.from_file(path) for path, _key, _meta in selected)
+    return CStoreCarrierSelection(os.path.abspath(directory), carriers, key,
+                                  len(items), required_slices, window, filters)
+
+
+def _cstore_volume_slices(args) -> int:
+    value = getattr(args, 'cstore_volume_slices', DEFAULT_CSTORE_VOLUME_SLICES)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = DEFAULT_CSTORE_VOLUME_SLICES
+    return max(1, parsed)
+
+
+def _cstore_min_volume_slices(args) -> int:
+    value = getattr(args, 'cstore_min_volume_slices', None)
+    if value is None:
+        return _cstore_volume_slices(args)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = _cstore_volume_slices(args)
+    return max(1, parsed)
+
+
+def _cstore_volume_window(args) -> str:
+    window = str(getattr(args, 'cstore_volume_window', 'auto') or 'auto').lower()
+    return window if window in ('auto', 'middle', 'first', 'last') else 'middle'
+
+
+def _cstore_attack_placement(args) -> str:
+    placement = str(getattr(args, 'cstore_attack_placement', 'auto') or 'auto').lower()
+    allowed = ('auto', 'separate', 'inline-first', 'inline-middle', 'inline-last')
+    return placement if placement in allowed else 'auto'
+
+
+def _cstore_attack_placement_for_result(args, result: AttackResult) -> str:
+    placement = _cstore_attack_placement(args)
+    if placement != 'auto':
+        return placement
+    metadata = result.metadata or {}
+    declared = str(metadata.get('cstore_attack_placement') or '').lower()
+    if declared in ('separate', 'inline-first', 'inline-middle', 'inline-last'):
+        return declared
+    if metadata.get('payload_region') == transport.REGION_WHOLE_FILE:
+        return 'separate'
+    if metadata.get('zone') in ('preamble_dos_header', 'preamble_dos_stub',
+                                'trailing', 'fragmented'):
+        return 'separate'
+    if metadata.get('polyglot') or metadata.get('container_format'):
+        return 'separate'
+    if metadata.get('artifact_category') or metadata.get('source_path'):
+        return 'separate'
+    if metadata.get('coverage_scope') in (
+            'storage-quota-disk-pressure', 'private-tag-metadata-pressure'):
+        return 'separate'
+    return 'inline-middle'
+
+
+def _inline_attack_index(count: int, placement: str) -> int:
+    if placement == 'inline-first':
+        return 0
+    if placement == 'inline-last':
+        return count - 1
+    return count // 2
+
+
+def _get_cstore_file_selection(args) -> Optional[CStoreCarrierSelection]:
+    """Load ``--cstore-file`` as one carrier or a directory-backed series."""
+    path = getattr(args, 'cstore_file', None)
+    if not path:
+        return None
+    path = os.path.abspath(os.fspath(path))
+    slices = _cstore_volume_slices(args)
+    min_slices = _cstore_min_volume_slices(args)
+    window = _cstore_volume_window(args)
+    filters = _cstore_series_filters(args)
+    cached = getattr(args, '_cstore_file_selection', None)
+    if os.path.isdir(path):
+        if (cached is not None and cached.path == path
+                and len(cached.carriers) == slices
+                and cached.min_slices == max(slices, min_slices)
+                and cached.window == window
+                and cached.filters == filters):
+            return cached
+        selection = _select_cstore_series(path, slices, min_slices, window, filters)
+    else:
+        if cached is not None and cached.path == path:
+            return cached
+        selection = CStoreCarrierSelection(path, (Carrier.from_file(path),))
+    args._cstore_file_selection = selection
+    return selection
+
+
 def _get_cstore_file_context(args) -> Optional[Carrier]:
-    """Load ``--cstore-file`` as a byte-faithful carrier, cached on ``args``.
+    """Load ``--cstore-file`` as a byte-faithful primary carrier, cached on ``args``.
 
     The carrier is read once and never mutated: every attack takes an edit
     against the same immutable bytes, so no attack can leak state into the
     next one and the object the operator validated is the object each test
     starts from.
     """
-    path = getattr(args, 'cstore_file', None)
-    if not path:
+    selection = _get_cstore_file_selection(args)
+    return None if selection is None else selection.primary
+
+
+def _new_cstore_slice_uid(slice_index: int) -> str:
+    random_component = uuid.uuid4().int % (10 ** 30)
+    return f"1.2.826.0.1.3680043.10.543.{random_component}.{slice_index}"
+
+
+def _carrier_text_value(carrier: Carrier, tag: int) -> Optional[str]:
+    raw = carrier.value_of(tag)
+    if raw is None:
         return None
-    path = os.path.abspath(os.fspath(path))
-    cached = getattr(args, '_cstore_file_context', None)
-    if cached is not None and cached.path == path:
-        return cached
-    carrier = Carrier.from_file(path)
-    args._cstore_file_context = carrier
-    return carrier
+    return raw.decode('latin-1', errors='replace').rstrip('\x00 ').strip()
+
+
+def _identity_from_carried_payload(carried, fallback: overlay.VolumeIdentity) -> overlay.VolumeIdentity:
+    try:
+        carrier = Carrier.from_bytes(carried.part10)
+    except CarrierError:
+        return fallback
+    return overlay.VolumeIdentity(
+        _carrier_text_value(carrier, _TAG_STUDY_INSTANCE_UID)
+        or fallback.study_instance_uid,
+        _carrier_text_value(carrier, _TAG_SERIES_INSTANCE_UID)
+        or fallback.series_instance_uid,
+        _carrier_text_value(carrier, _TAG_PATIENT_ID) or fallback.patient_id,
+        _carrier_text_value(carrier, _TAG_PATIENT_NAME) or fallback.patient_name,
+    )
+
+
+def _cstore_file_payloads_for_result(args, result: Optional[AttackResult]):
+    """Render ``--cstore-file`` as one object or a small navigable series."""
+    selection = _get_cstore_file_selection(args)
+    if selection is None:
+        return None
+    carriers = selection.carriers
+    if len(carriers) == 1:
+        return [overlay.carry(
+            carriers[0], result,
+            transfer_syntax=getattr(args, 'store_transfer_syntax', None),
+            store_sop=getattr(args, 'store_sop', None))]
+
+    if result is None:
+        return [overlay.carry(
+            carrier, None,
+            transfer_syntax=getattr(args, 'store_transfer_syntax', None),
+            store_sop=getattr(args, 'store_sop', None))
+            for carrier in carriers]
+
+    identity = overlay.volume_identity_for_result(result)
+    placement = _cstore_attack_placement_for_result(args, result)
+    payloads = []
+    if placement == 'separate':
+        for index, carrier in enumerate(carriers, 1):
+            payloads.append(overlay.carry(
+                carrier, None,
+                transfer_syntax=getattr(args, 'store_transfer_syntax', None),
+                store_sop=getattr(args, 'store_sop', None),
+                volume_identity=identity,
+                sop_instance_uid=_new_cstore_slice_uid(index)))
+        payloads.append(overlay.carry(
+            carriers[0], result,
+            transfer_syntax=getattr(args, 'store_transfer_syntax', None),
+            store_sop=getattr(args, 'store_sop', None)))
+        attack_item = len(payloads)
+        attack_series = 'separate'
+    else:
+        attack_index = _inline_attack_index(len(carriers), placement)
+        attack = overlay.carry(
+            carriers[attack_index], result,
+            transfer_syntax=getattr(args, 'store_transfer_syntax', None),
+            store_sop=getattr(args, 'store_sop', None),
+            volume_identity=identity,
+            sop_instance_uid=_new_cstore_slice_uid(attack_index + 1))
+        identity = _identity_from_carried_payload(attack, identity)
+        for index, carrier in enumerate(carriers, 1):
+            if index - 1 == attack_index:
+                payloads.append(overlay.carry(
+                    carrier, result,
+                    transfer_syntax=getattr(args, 'store_transfer_syntax', None),
+                    store_sop=getattr(args, 'store_sop', None),
+                    volume_identity=identity,
+                    sop_instance_uid=_new_cstore_slice_uid(index)))
+            else:
+                payloads.append(overlay.carry(
+                    carrier, None,
+                    transfer_syntax=getattr(args, 'store_transfer_syntax', None),
+                    store_sop=getattr(args, 'store_sop', None),
+                    volume_identity=identity,
+                    sop_instance_uid=_new_cstore_slice_uid(index)))
+        attack_item = attack_index + 1
+        attack_series = placement
+    result.metadata['cstore_file_volume_slices'] = len(carriers)
+    result.metadata['cstore_file_display_volume_slices'] = len(carriers)
+    result.metadata['cstore_file_source_slices'] = selection.source_slices
+    result.metadata['cstore_file_min_volume_slices'] = selection.min_slices
+    result.metadata['cstore_file_volume_window'] = selection.window
+    result.metadata['cstore_file_attack_item'] = attack_item
+    result.metadata['cstore_file_attack_series'] = attack_series
+    return payloads
 
 
 def _cstore_file_payload_for_result(args, result: Optional[AttackResult]):
@@ -297,64 +719,67 @@ def _cstore_file_payload_for_result(args, result: Optional[AttackResult]):
     The rendering itself lives in :mod:`c_scare.overlay`; all this does is
     turn command-line options into its arguments.
     """
-    carrier = _get_cstore_file_context(args)
-    if carrier is None:
+    payloads = _cstore_file_payloads_for_result(args, result)
+    if payloads is None:
         return None
-    return overlay.carry(
-        carrier, result,
-        transfer_syntax=getattr(args, 'store_transfer_syntax', None),
-        store_sop=getattr(args, 'store_sop', None))
+    return payloads[0]
 
 
 
 def _run_cstore_smoke(args, target) -> int:
-    """Store one known-good object and report the DIMSE status.
-
-    Run this before and after a catalog to separate "the SCP rejected this
-    attack" from "the SCP stopped accepting anything" — a rejection only means
-    something if the same channel accepts a valid object.
-    """
-    file_payload = _cstore_file_payload_for_result(args, None)
-    if file_payload is not None:
-        payload = file_payload.dataset
-        sop_class = file_payload.sop_class_uid
-        sop_instance = file_payload.sop_instance_uid
-        transfer_syntax = file_payload.transfer_syntax
+    store_transport = _transport_for(args, target)
+    file_payloads = _cstore_file_payloads_for_result(args, None)
+    if file_payloads is not None:
+        first = file_payloads[0]
+        sop_class = first.sop_class_uid
+        transfer_syntax = first.transfer_syntax
     else:
         sop_class = getattr(args, 'store_sop', None) or overlay.DEFAULT_STORE_SOP
         transfer_syntax = (getattr(args, 'store_transfer_syntax', None)
                            or overlay.DEFAULT_STORE_TRANSFER_SYNTAX)
         sop_instance = f"1.2.826.0.1.3680043.10.543.{int(time.time())}.3"
-        payload = overlay.smoke_dataset(sop_class, sop_instance,
-                                        transfer_syntax)
+        dataset = overlay.smoke_dataset(sop_class, sop_instance, transfer_syntax)
+        file_payloads = [overlay.CarriedPayload(
+            dataset, sop_class, sop_instance, transfer_syntax,
+            part10_file(standard_file_meta(sop_class, sop_instance, transfer_syntax),
+                        dataset=dataset))]
     print("C-STORE smoke: sending known-good dataset")
+    print(f"  Transport: {store_transport.name}")
     if getattr(args, 'cstore_file', None):
         print(f"  File: {os.path.abspath(os.fspath(args.cstore_file))}")
+    if len(file_payloads) > 1:
+        print(f"  Slices: {len(file_payloads)}")
     print(f"  SOP Class: {sop_class}")
     print(f"  Transfer Syntax: {transfer_syntax}")
     print(f"  Called AE: {getattr(args, 'ae_title', 'TARGET')}")
     print(f"  Calling AE: {getattr(args, 'calling_ae', 'ATTACKER')}")
-    outcome = deliver.send_cstore_outcome(
-        target, payload, sop_class, sop_instance,
-        transfer_syntax=transfer_syntax,
-        called_ae=getattr(args, 'ae_title', 'TARGET'),
-        calling_ae=getattr(args, 'calling_ae', 'ATTACKER'),
-        timeout=getattr(args, 'timeout', 5.0),
-    )
-    if outcome.status == 0x0000:
-        print("C-STORE smoke: PASS status=0x0000")
-        return 0
-    if outcome.status is not None:
-        print(f"C-STORE smoke: FAIL status=0x{outcome.status:04X}")
+    for index, file_payload in enumerate(file_payloads, 1):
+        outgoing = (file_payload.part10 if store_transport.carries_whole_file
+                    else file_payload.dataset)
+        outcome = store_transport.store(
+            outgoing, sop_class_uid=file_payload.sop_class_uid,
+            sop_instance_uid=file_payload.sop_instance_uid,
+            transfer_syntax=file_payload.transfer_syntax,
+            timeout=getattr(args, 'timeout', 5.0),
+        )
+        label = f" slice {index}/{len(file_payloads)}" if len(file_payloads) > 1 else ""
+        if store_transport.carries_whole_file and outcome.accepted:
+            print(f"C-STORE smoke:{label} PASS HTTP status={outcome.status}")
+            continue
+        if outcome.status == 0x0000:
+            print(f"C-STORE smoke:{label} PASS status=0x0000")
+            continue
+        if outcome.status is not None:
+            print(f"C-STORE smoke:{label} FAIL status=0x{outcome.status:04X}")
+            return 1
+        # This check exists to tell "the SCP rejected an attack" from "the SCP
+        # stopped accepting anything", so naming the reason is the whole job.
+        hint = _CSTORE_SMOKE_HINTS.get(str(outcome.reason).split(':')[0],
+                                       f'({outcome.reason})')
+        print(f"C-STORE smoke:{label} FAIL {hint}")
         return 1
-    # This check exists to tell "the SCP rejected an attack" from "the SCP
-    # stopped accepting anything", so naming the reason is the whole job — a
-    # bare "association/C-STORE failed" leaves the operator with the same
-    # question they ran the smoke test to answer.
-    hint = _CSTORE_SMOKE_HINTS.get(str(outcome.reason).split(':')[0],
-                                   f'({outcome.reason})')
-    print(f"C-STORE smoke: FAIL {hint}")
-    return 1
+    print("C-STORE smoke: PASS volume accepted")
+    return 0
 
 
 #: One implementation of "where does the Data Set start", shared with the
@@ -363,9 +788,6 @@ def _run_cstore_smoke(args, target) -> int:
 _dataset_from_part10 = carrier_mod.dataset_from_part10
 is_part10 = carrier_mod.is_part10
 _decode_uid_value = carrier_mod.decode_uid_value
-
-
-is_part10 = carrier_mod.is_part10
 
 
 def _delivery_kind(args, result: AttackResult) -> str:
@@ -399,6 +821,8 @@ def _delivery_kind(args, result: AttackResult) -> str:
     # auto
     if has_steps:
         return 'sequence'
+    if result.metadata.get('delivery_hint') == 'media':
+        return 'media'
     if result.metadata.get('delivery_hint') == 'cstore':
         return 'cstore'
     if is_part10(result.payload):
@@ -416,11 +840,13 @@ def _association_cost(kind: str, result: AttackResult) -> int:
     """Associations one delivery opens. Each 'pdu'/'cstore' delivery makes a
     single connection; a 'sequence' shares one connection across its steps,
     except ``sm_double_association``-style attacks whose steps each carry an
-    A-ASSOCIATE-RQ."""
+    A-ASSOCIATE-RQ or ``concurrent_workers`` attacks that fan out in parallel."""
+    workers = max(1, int(result.metadata.get('concurrent_workers', 1) or 1))
     if kind != 'sequence':
-        return 1
+        return workers
     steps = result.metadata.get('steps') or []
-    return max(1, sum(1 for s in steps if s and s[0] == _ASSOCIATE_RQ_PDU_TYPE))
+    per_worker = max(1, sum(1 for s in steps if s and s[0] == _ASSOCIATE_RQ_PDU_TYPE))
+    return per_worker * workers
 
 
 def _charge_associations(args, count: int) -> None:
@@ -450,7 +876,7 @@ def _dry_run_write(args, result: AttackResult, kind: str, payloads: List[bytes])
         return
     os.makedirs(out_dir, exist_ok=True)
     safe = re.sub(r'[^A-Za-z0-9_.-]', '_', result.name) or 'payload'
-    ext = '.dcm' if kind == 'cstore' else '.bin'
+    ext = '.dcm' if kind in ('cstore', 'media') else '.bin'
     for i, blob in enumerate(payloads):
         suffix = f'.{i:02d}' if len(payloads) > 1 else ''
         path = os.path.join(out_dir, f'{safe}{suffix}{ext}')
@@ -459,54 +885,94 @@ def _dry_run_write(args, result: AttackResult, kind: str, payloads: List[bytes])
     result.metadata['dry_run_files'] = len(payloads)
 
 
+def _mutate_outgoing(args, result: AttackResult, payload: bytes, index: int = 0):
+    modes = getattr(args, 'mutate', None)
+    if not modes:
+        return payload
+    from .hostile import mutate_payload
+    mutated = mutate_payload(payload, str(modes).split(','), seed=len(result.name) + index)
+    result.metadata['mutation'] = modes
+    return mutated
+
+
 def _deliver(args, result: AttackResult, target, timeout: float):
     """Deliver one (optionally mutated) payload by the chosen method. Returns
     ``(response, error)`` where response is bytes/None and error is a short
     ProtocolMonitor signal ('timeout'/'refused'/...) or None."""
     payload = result.payload
-    mutate_modes = getattr(args, 'mutate', None)
-    if mutate_modes:
-        try:
-            from .hostile import mutate_payload
-            payload = mutate_payload(payload, str(mutate_modes).split(','),
-                                     seed=len(result.name))
-            result.metadata['mutation'] = mutate_modes
-        except Exception as e:  # mutation must never abort a delivery
-            result.metadata['mutation_error'] = str(e)
-
     kind = _delivery_kind(args, result)
     result.metadata['delivery'] = kind
-    _charge_associations(args, _association_cost(kind, result))
+    if (getattr(args, 'dicomweb_url', None) and kind in ('pdu', 'sequence')
+            and not getattr(args, 'allow_mixed_transports', False)):
+        reason = 'unsupported_transport:raw_DIMSE_requires_explicit_mixed_transport'
+        result.metadata['delivery_error'] = reason
+        return None, f'undelivered:{reason}'
+    if kind not in ('cstore', 'media'):
+        _charge_associations(args, _association_cost(kind, result))
     try:
+        if kind == 'media':
+            if getattr(args, 'dry_run', None):
+                _dry_run_write(args, result, kind, [payload])
+                return None, 'dry_run'
+            reason = 'media_only:use_c-scare-media-attacks'
+            result.metadata['delivery_error'] = reason
+            return None, f'undelivered:{reason}'
         if kind == 'sequence':
             steps = _render_sequence_steps(args, result,
                                            list(result.metadata.get('steps') or [payload]))
+            steps = [_mutate_outgoing(args, result, step, index)
+                     for index, step in enumerate(steps)]
+            result.sent_payload = b''.join(steps)
+            result.metadata['sent_sha256'] = hashlib.sha256(result.sent_payload).hexdigest()
             if getattr(args, 'dry_run', None):
                 _dry_run_write(args, result, kind, steps)
                 return None, 'dry_run'
             expectations = _sequence_expectations(steps)
-            responses = deliver.send_sequence(target, steps, timeout=timeout,
-                                              expect_response=expectations)
-            # The verdict is the last reply the peer actually sent. Reading
-            # responses[-1] would report 'timeout' for every sequence that ends
-            # on a deliberately unanswerable step (a trailing A-ABORT, a
-            # dangling fragment) even though the peer answered earlier steps.
-            last = next((r for r in reversed(responses) if r is not None), None)
-            return last, ('timeout' if last is None else None)
+            workers = max(1, int(result.metadata.get('concurrent_workers', 1) or 1))
+            if workers > 1:
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(deliver.send_sequence, target, steps,
+                                    timeout=timeout, expect_response=expectations)
+                        for _ in range(workers)
+                    ]
+                    worker_responses = [f.result() for f in futures]
+                responses = worker_responses[0] if worker_responses else []
+                result.metadata['concurrent_worker_count'] = len(worker_responses)
+            else:
+                responses = deliver.send_sequence(target, steps, timeout=timeout,
+                                                  expect_response=expectations)
+            result.metadata['sequence_evidence'] = [
+                {'step': index, 'pdu_type': step[0] if step else None,
+                 'expected_response': expectations[index],
+                 'response': response.hex() if response is not None else None}
+                for index, (step, response) in enumerate(zip(steps, responses))]
+            setup = bool(len(steps) > 1 and steps[0] and steps[0][0] == 1)
+            if setup and (not responses or not responses[0] or responses[0][0] != 2):
+                result.metadata['delivery_error'] = 'sequence_setup_not_accepted'
+                return None, 'undelivered:sequence_setup_not_accepted'
+            observed = responses[1:] if setup else responses
+            last = next((response for response in reversed(observed) if response is not None), None)
+            return last, ('limit:sequence_observation' if last is None else 'sequence_response')
         if kind == 'cstore':
-            carrier = _transport_for(args, target)
-            file_payload = _cstore_file_payload_for_result(args, result)
-            dry_run_blob = None
-            if file_payload is not None:
-                sop_class = file_payload.sop_class_uid
-                sop_inst = file_payload.sop_instance_uid
-                transfer_syntax = file_payload.transfer_syntax
-                # STOW-RS posts complete instances; C-STORE carries a Data Set.
-                cstore_payload = (file_payload.part10
-                                  if carrier.carries_whole_file
-                                  else file_payload.dataset)
-                dry_run_blob = file_payload.part10
-            elif carrier.carries_whole_file:
+            store_transport = _transport_for(args, target)
+            file_payloads = _cstore_file_payloads_for_result(args, result)
+            cstore_items = []
+            if file_payloads is not None:
+                for file_payload in file_payloads:
+                    # STOW-RS posts complete instances; C-STORE carries a Data Set.
+                    cstore_payload = (file_payload.part10
+                                      if store_transport.carries_whole_file
+                                      else file_payload.dataset)
+                    cstore_items.append((
+                        cstore_payload,
+                        file_payload.sop_class_uid,
+                        file_payload.sop_instance_uid,
+                        file_payload.transfer_syntax,
+                        file_payload.part10,
+                    ))
+            elif store_transport.carries_whole_file:
                 # STOW-RS posts complete instances, so the Part-10 wrapper is
                 # what goes up — stripping it here would throw away the
                 # preamble this transport exists to carry.
@@ -518,7 +984,15 @@ def _deliver(args, result: AttackResult, target, timeout: float):
                 sop_inst = result.metadata.get('sop_instance_uid') \
                     or part10_meta.get('sop_instance_uid') or '1.2.3.4.5'
                 transfer_syntax = result.metadata.get('transfer_syntax') \
-                    or part10_meta.get('transfer_syntax')
+                    or part10_meta.get('transfer_syntax') \
+                    or getattr(args, 'store_transfer_syntax', None) \
+                    or result.metadata.get('encoded_transfer_syntax') \
+                    or _DEFAULT_ENCODED_TRANSFER_SYNTAX
+                if not is_part10(cstore_payload):
+                    cstore_payload = part10_file(standard_file_meta(
+                        sop_class, sop_inst, transfer_syntax), dataset=cstore_payload)
+                cstore_items.append((cstore_payload, sop_class, sop_inst,
+                                     transfer_syntax, cstore_payload))
             else:
                 cstore_payload, part10_meta = _dataset_from_part10(payload)
                 sop_class = result.metadata.get('sop_class_uid') \
@@ -528,26 +1002,91 @@ def _deliver(args, result: AttackResult, target, timeout: float):
                     or part10_meta.get('sop_instance_uid') or '1.2.3.4.5'
                 transfer_syntax = result.metadata.get('transfer_syntax') \
                     or part10_meta.get('transfer_syntax') \
-                    or getattr(args, 'store_transfer_syntax', None)
+                    or getattr(args, 'store_transfer_syntax', None) \
+                    or result.metadata.get('encoded_transfer_syntax') \
+                    or _DEFAULT_ENCODED_TRANSFER_SYNTAX
                 if part10_meta.get('part10_stripped'):
                     result.metadata['cstore_stripped_part10'] = True
+                rendered_file = payload if is_part10(payload) else part10_file(
+                    standard_file_meta(sop_class, sop_inst, transfer_syntax), dataset=cstore_payload)
+                cstore_items.append((cstore_payload, sop_class, sop_inst,
+                                     transfer_syntax, rendered_file))
+
+            for index, (wire, sop_class, sop_inst, syntax, rendered_file) in enumerate(cstore_items):
+                mutated = _mutate_outgoing(args, result, wire, index)
+                if store_transport.carries_whole_file:
+                    rendered_file = mutated
+                elif mutated != wire:
+                    rendered_file = rendered_file[:len(rendered_file) - len(wire)] + mutated
+                cstore_items[index] = (mutated, sop_class, sop_inst, syntax, rendered_file)
+            attack_item = int(result.metadata.get('cstore_file_attack_item') or 1)
+            attack_index = max(0, min(attack_item - 1, len(cstore_items) - 1))
+            wire, sop_class, sop_inst, syntax, rendered_file = cstore_items[attack_index]
+            result.sent_payload = rendered_file
+            result.metadata['sent_sha256'] = hashlib.sha256(wire).hexdigest()
+            identity = {
+                'sop_class_uid': sop_class, 'sop_instance_uid': sop_inst,
+                'transfer_syntax': syntax,
+            }
+            try:
+                rendered = Carrier.from_bytes(rendered_file)
+                for key, tag in (('study_instance_uid', _TAG_STUDY_INSTANCE_UID),
+                                 ('series_instance_uid', _TAG_SERIES_INSTANCE_UID)):
+                    identity[key] = rendered.text_of(tag) or result.metadata.get(key)
+            except CarrierError:
+                pass
+            attack_called_ae = (result.metadata.get('called_ae_title')
+                                or result.metadata.get('called_ae'))
+            attack_calling_ae = (result.metadata.get('calling_ae_title')
+                                 or result.metadata.get('calling_ae'))
+            if attack_called_ae:
+                identity['called_ae_title'] = attack_called_ae
+            if attack_calling_ae:
+                identity['calling_ae_title'] = attack_calling_ae
+            result.metadata['delivered_identity'] = identity
+            _charge_associations(args, len(cstore_items))
             if getattr(args, 'dry_run', None):
                 # Write the whole file when there is one. A bare Data Set with
                 # a .dcm name opens in nothing, and --dry-run exists so an
                 # operator can look at what a run would send before it sends it.
                 _dry_run_write(args, result, kind,
-                               [dry_run_blob if dry_run_blob is not None
-                                else cstore_payload])
+                               [item[4] for item in cstore_items])
                 return None, 'dry_run'
-            outcome = carrier.store(
-                cstore_payload, sop_class_uid=sop_class,
-                sop_instance_uid=sop_inst, transfer_syntax=transfer_syntax,
-                study_instance_uid=result.metadata.get('study_instance_uid'),
-                timeout=timeout)
+            store_ae_kwargs = {}
+            if attack_called_ae:
+                store_ae_kwargs['called_ae'] = attack_called_ae
+            if attack_calling_ae:
+                store_ae_kwargs['calling_ae'] = attack_calling_ae
+            outcomes = []
+            for cstore_payload, sop_class, sop_inst, transfer_syntax, _dry_blob in cstore_items:
+                outcomes.append(store_transport.store(
+                    cstore_payload, sop_class_uid=sop_class,
+                    sop_instance_uid=sop_inst, transfer_syntax=transfer_syntax,
+                    study_instance_uid=result.metadata.get('study_instance_uid'),
+                    timeout=timeout, **store_ae_kwargs))
+            outcome = outcomes[attack_index]
+            display_count = int(result.metadata.get('cstore_file_display_volume_slices') or 0)
+            if display_count:
+                display_outcomes = outcomes[:display_count]
+                result.metadata['cstore_file_volume_accepted_slices'] = sum(
+                    1 for item in display_outcomes if item.accepted)
+                result.metadata['cstore_file_volume_statuses'] = [
+                    item.status if item.status is not None else item.reason
+                    for item in display_outcomes]
+                result.metadata['cstore_file_attack_status'] = outcome.status
+                result.metadata['cstore_file_attack_reason'] = outcome.reason
             status = outcome.status
-            result.metadata['transport'] = carrier.name
+            result.metadata['transport'] = store_transport.name
             result.metadata['cstore_status'] = status
             result.metadata['store_accepted'] = outcome.accepted
+            if outcome.reason and str(outcome.reason).startswith(('limit:', 'error:', 'protocol:')):
+                result.metadata['delivery_error'] = outcome.reason
+                return None, str(outcome.reason)
+            if not outcome.delivered:
+                reason = outcome.reason or (
+                    f'status:{status}' if status is not None else 'unknown')
+                result.metadata['delivery_error'] = reason
+                return None, f'undelivered:{reason}'
             if status is None:
                 result.metadata['delivery_error'] = outcome.reason
                 # A payload that never reached the target's parser supports no
@@ -555,12 +1094,13 @@ def _deliver(args, result: AttackResult, target, timeout: float):
                 # rather than as an absent response. Reasons that *are* target
                 # behaviour (refused, reset, silence after the object was sent)
                 # keep their existing ProtocolMonitor signals.
-                if not outcome.delivered:
-                    return None, f'undelivered:{outcome.reason}'
                 reason = str(outcome.reason).split(':')[0]
                 return None, reason if reason in ('refused', 'reset') else 'timeout'
             return bytes([(status >> 8) & 0xFF, status & 0xFF]), 'cstore_status'
         payload = _render_association_ae_titles(payload, args, result)
+        payload = _mutate_outgoing(args, result, payload)
+        result.sent_payload = payload
+        result.metadata['sent_sha256'] = hashlib.sha256(payload).hexdigest()
         if getattr(args, 'dry_run', None):
             _dry_run_write(args, result, kind, [payload])
             return None, 'dry_run'
@@ -616,20 +1156,26 @@ def _round_trip(args, result: AttackResult, target, timeout: float):
     """
     if not result.metadata.get('store_accepted'):
         return None, None, 'not_stored'
-    sop_class = (result.metadata.get('sop_class_uid') or overlay.DEFAULT_STORE_SOP)
-    sop_instance = result.metadata.get('sop_instance_uid')
+    identity = result.metadata.get('delivered_identity') or result.metadata
+    sop_class = (identity.get('sop_class_uid') or overlay.DEFAULT_STORE_SOP)
+    sop_instance = identity.get('sop_instance_uid')
     if not sop_instance:
         return None, None, 'no_sop_instance_uid'
 
-    _charge_associations(args, 1)
+    try:
+        _charge_associations(args, 1)
+    except AssociationBudgetExceeded as exc:
+        args._partial_reason = str(exc)
+        result.metadata['retrieve_reason'] = 'association_budget'
+        return result.sent_payload or result.payload, None, 'association_budget'
     outcome = _transport_for(args, target).retrieve(
         sop_class_uid=sop_class, sop_instance_uid=sop_instance,
-        study_instance_uid=result.metadata.get('study_instance_uid'),
-        series_instance_uid=result.metadata.get('series_instance_uid'),
-        transfer_syntax=result.metadata.get('transfer_syntax'),
+        study_instance_uid=identity.get('study_instance_uid'),
+        series_instance_uid=identity.get('series_instance_uid'),
+        transfer_syntax=identity.get('transfer_syntax'),
         timeout=timeout)
     result.metadata['retrieve_reason'] = outcome.reason
-    return result.payload, outcome.data, outcome.reason
+    return result.sent_payload or result.payload, outcome.data, outcome.reason
 
 
 def _run_monitored_test(args, result: AttackResult, target, timeout: float):
@@ -660,11 +1206,25 @@ def _run_monitored_test(args, result: AttackResult, target, timeout: float):
     if any(isinstance(m, SanitizerMonitor) for m in monitors):
         time.sleep(SANITIZER_FLUSH_DELAY)
 
+    post_delay = float(getattr(args, 'post_test_delay', 0.0) or 0.0)
+    if post_delay > 0 and error != 'dry_run':
+        time.sleep(post_delay)
+
     for monitor in monitors:
         report = monitor.post_test()
         result.monitor_reports.append(report)
-        if report.detected:
-            result.success = True
+
+    if any(report.detected for report in result.monitor_reports):
+        result.verdict = AttackVerdict.FINDING
+    elif any(report.finding_type == 'execution:tool_error' for report in result.monitor_reports):
+        result.verdict = AttackVerdict.TOOL_ERROR
+    elif (error == 'dry_run'
+          or any(report.finding_type in (
+              'delivery:not_delivered', 'retrieve:unavailable', 'execution:limited')
+                 for report in result.monitor_reports)):
+        result.verdict = AttackVerdict.INCONCLUSIVE
+    else:
+        result.verdict = AttackVerdict.CLEAN
 
     ended_ns = time.time_ns()
     result.metadata['ended_at'] = _timestamp_from_ns(ended_ns)
@@ -677,197 +1237,44 @@ def _run_monitored_test(args, result: AttackResult, target, timeout: float):
         time.sleep(0.5)
 
 
-def _sarif_fingerprint(result, detections) -> str:
-    """Stable dedup key for a finding.
-
-    Two crashes with the same finding types and top stack frame collapse to one
-    SARIF result for the consumer (GitHub code scanning et al.), so a campaign
-    that rediscovers the same bug a thousand times reports it once. Built from
-    the finding types plus the first line of the first stack trace; falls back
-    to category/name when there is no detection (e.g. a clean catalog delivery).
-    """
-    import hashlib
-
-    parts = [f"{rpt.finding_type}" for rpt in detections]
-    for rpt in detections:
-        if rpt.evidence:
-            parts.append(rpt.evidence.strip().splitlines()[0].strip())
-            break
-    if not parts:
-        parts = [result.category, result.name]
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
-
-
-_SARIF_ERROR_FINDING_PREFIXES = (
-    "asan:", "ubsan:", "msan:", "lsan:", "crash:",
-    "protocol:accepted", "resource:", "canary:", "coredump:",
-    "filesystem-canary", "target-coredump",
-)
-_SARIF_WARNING_FINDING_PREFIXES = ("network:", "protocol:unexpected_pdu")
-
-
-def _sarif_level(result, detections) -> str:
-    """Map evidence strength to SARIF severity without promoting transport noise."""
-    finding_types = [report.finding_type or "" for report in detections]
-    if any(kind.startswith(_SARIF_ERROR_FINDING_PREFIXES) for kind in finding_types):
-        return "error"
-    if any(kind.startswith(_SARIF_WARNING_FINDING_PREFIXES) for kind in finding_types):
-        return "warning"
-    if detections:
-        return "warning"
-    if result.success is None:
-        return "note"
-    return "error"
-
-
-def write_sarif(results: list, filepath: str):
-    """Write SARIF v2.1.0 report from AttackResult objects."""
-    import json
-
-    rules = {}
-    sarif_results = []
-    for r in results:
-        rule_id = f"{r.category}/{r.name}"
-        if rule_id not in rules:
-            rule_def = {
-                "id": rule_id,
-                "shortDescription": {"text": r.name},
-            }
-            if r.cve:
-                rule_def["helpUri"] = f"https://cve.mitre.org/cgi-bin/cvename.cgi?name={r.cve}"
-            rules[rule_id] = rule_def
-
-        detections = [rpt for rpt in r.monitor_reports if rpt.detected]
-        # Transport failures alone are weak evidence because malformed inputs
-        # commonly provoke resets/timeouts. Confirmed acceptance, crashes,
-        # canaries, coredumps, sanitizer output, and resource growth are errors.
-        level = _sarif_level(r, detections)
-        result_obj = {
-            "ruleId": rule_id,
-            "level": level,
-            "message": {"text": r.description},
-            "partialFingerprints": {
-                "cscareFinding/v1": _sarif_fingerprint(r, detections),
-            },
-            "properties": {
-                "category": r.category,
-                "expected_behavior": r.expected_behavior,
-            },
-        }
-        # Grey-box triage results carry the crash/queue input path; surface it as
-        # the result location so consumers can locate and dedup by artifact.
-        crash_path = r.metadata.get("crash_path")
-        if crash_path:
-            result_obj["locations"] = [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": crash_path},
-                },
-            }]
-        if r.cve:
-            result_obj["properties"]["cve"] = r.cve
-        for key in (
-            "delivery", "mutation", "started_at", "ended_at",
-            "started_epoch_ns", "ended_epoch_ns", "duration_ms",
-        ):
-            if r.metadata.get(key) is not None:
-                result_obj["properties"][key] = r.metadata[key]
-        if detections:
-            result_obj["properties"]["monitors"] = [
-                {
-                    "finding_type": rpt.finding_type,
-                    "description": rpt.description,
-                    "evidence": rpt.evidence,
-                }
-                for rpt in detections
-            ]
-        sarif_results.append(result_obj)
-
-    sarif = {
-        "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "C-SCARE",
-                        "informationUri": "https://github.com/tmart234/C-SCARE",
-                        "rules": list(rules.values()),
-                    }
-                },
-                "results": sarif_results,
-            }
-        ],
-    }
-
-    with open(filepath, "w") as f:
-        json.dump(sarif, f, indent=2)
-
-
-def print_banner():
-    """Print C-Scare banner."""
-    banner = r"""
-  ____     ____                     
- / ___|   / ___|  ___ __ _ _ __ ___ 
-| |   ____\___ \ / __/ _` | '__/ _ \
-| |__|_____|__) | (_| (_| | | |  __/
- \____|   |____/ \___\__,_|_|  \___|
-
-    DICOM Security Testing Framework
-"""
-    print(banner)
-
-
-def print_result(result: AttackResult, verbose: bool = False):
-    """Print an attack result."""
-    status = "OK" if result.success is True else ("FAIL" if result.success is False else "?")
-    cve_tag = f" [{result.cve}]" if result.cve else ""
-
-    detections = [r for r in result.monitor_reports if r.detected]
-    if detections:
-        detection_str = f" -> {detections[0].finding_type}"
-    else:
-        detection_str = ""
-
-    print(f"{status} {result.name}{cve_tag}{detection_str}")
-    if verbose:
-        print(f"  Category: {result.category}")
-        print(f"  Description: {result.description}")
-        print(f"  Expected: {result.expected_behavior}")
-        if result.metadata:
-            print(f"  Metadata: {result.metadata}")
-        print(f"  Payload size: {len(result.payload)} bytes")
-        if result.response:
-            print(f"  Response size: {len(result.response)} bytes")
-        for report in result.monitor_reports:
-            if report.detected:
-                print(f"  Monitor: {report.finding_type} - {report.description}")
-                if report.evidence:
-                    for line in report.evidence.split('\n')[:5]:
-                        print(f"    {line}")
-        print()
-
-
 def run_cve_attacks(args) -> int:
     """Run CVE-specific attack reproductions."""
-    print("\n=== CVE Attack Patterns ===\n")
+    return _run_catalog(args, CVEAttacks, 'CVE Attack Patterns')
 
-    all_results = []
-    for i, result in enumerate(CVEAttacks.all()):
-        _maybe_deliver(args, result, i)
-        print_result(result, args.verbose)
-        all_results.append(result)
 
-    print(f"\nTotal CVE test cases: {len(all_results)}")
-    _collect_results(args, all_results)
-
-    if args.output:
-        os.makedirs(args.output, exist_ok=True)
-        for result in all_results:
-            filepath = _save_corpus_file(result, args.output)
-            if args.verbose:
-                print(f"Saved: {filepath}")
-
-    return 0
+def _deliver_fuzz_command(args, result: AttackResult):
+    from .scapy_dicom import (
+        DICOM, P_DATA_TF, PresentationDataValueItem, raw_associate_rq,
+        VERIFICATION_SOP_CLASS_UID, CT_IMAGE_STORAGE_SOP_CLASS_UID,
+    )
+    store = result.name.startswith('c_store_')
+    sop_class = CT_IMAGE_STORAGE_SOP_CLASS_UID if store else VERIFICATION_SOP_CLASS_UID
+    command = bytes(DICOM() / P_DATA_TF(pdv_items=[PresentationDataValueItem(
+        context_id=1, is_command=1, is_last=1, data=result.payload)]))
+    if store:
+        from .scapy_dicom import C_STORE_RQ
+        instance = C_STORE_RQ(result.payload).affected_sop_instance_uid
+        if isinstance(instance, bytes):
+            instance = instance.rstrip(b'\x00').decode('ascii')
+        dataset = overlay.smoke_dataset(sop_class, instance, overlay.DEFAULT_STORE_TRANSFER_SYNTAX)
+        command = bytes(DICOM() / P_DATA_TF(pdv_items=[
+            PresentationDataValueItem(context_id=1, is_command=1, is_last=1, data=result.payload),
+            PresentationDataValueItem(context_id=1, is_command=0, is_last=1, data=dataset),
+        ]))
+    steps = [raw_associate_rq(getattr(args, 'ae_title', 'TARGET'),
+                              getattr(args, 'calling_ae', 'ATTACKER'), sop_class), command]
+    result.metadata['steps'] = steps
+    result.payload = b''.join(steps)
+    try:
+        _maybe_deliver(args, result, 0)
+    except AssociationBudgetExceeded:
+        raise
+    except Exception as exc:
+        result.verdict = AttackVerdict.TOOL_ERROR
+        result.metadata['execution_error'] = f'{type(exc).__name__}: {exc}'
+        result.monitor_reports.append(MonitorReport(
+            False, 'execution:tool_error', result.metadata['execution_error']))
+    _collect_results(args, [result])
 
 
 def run_fuzz_packets(args) -> int:
@@ -885,10 +1292,12 @@ def run_fuzz_packets(args) -> int:
     try:
         try:
             from .attacks import C_ECHO_RQ, C_STORE_RQ
-            from scapy.packet import raw, fuzz
+            from scapy.compat import raw
+            from scapy.packet import fuzz
         except ImportError:
             from attacks import C_ECHO_RQ, C_STORE_RQ
-            from scapy.packet import raw, fuzz
+            from scapy.compat import raw
+            from scapy.packet import fuzz
         
     except ImportError as e:
         print(f"ERROR: Could not import DIMSE classes: {e}")
@@ -896,6 +1305,7 @@ def run_fuzz_packets(args) -> int:
     
     count = args.count if hasattr(args, 'count') else 10
     results = []
+    failed_to_build = False
     
     # Test 1: C_ECHO with various modifications
     print("1. C_ECHO_RQ with field variations")
@@ -911,9 +1321,13 @@ def run_fuzz_packets(args) -> int:
                 description=f"C-ECHO-RQ test case #{i}",
                 expected_behavior="Parser should handle malformed fields",
             )
+            _deliver_fuzz_command(args, result)
             print_result(result, args.verbose)
             results.append(result)
+        except AssociationBudgetExceeded:
+            raise
         except Exception as e:
+            failed_to_build = True
             print(f"FAIL Failed to create C_ECHO_RQ #{i}: {e}")
     
     # Test 2: C_STORE with variations
@@ -934,9 +1348,13 @@ def run_fuzz_packets(args) -> int:
                 description=f"C-STORE-RQ test case #{i}",
                 expected_behavior="Parser should handle variations",
             )
+            _deliver_fuzz_command(args, result)
             print_result(result, args.verbose)
             results.append(result)
+        except AssociationBudgetExceeded:
+            raise
         except Exception as e:
+            failed_to_build = True
             print(f"FAIL Failed to create C_STORE_RQ #{i}: {e}")
     
     # Test 3: Generic Scapy fuzz()
@@ -952,13 +1370,16 @@ def run_fuzz_packets(args) -> int:
                 description=f"C-ECHO-RQ with Scapy fuzz() #{i}",
                 expected_behavior="Parser should handle malformed fields",
             )
+            _deliver_fuzz_command(args, result)
             print_result(result, args.verbose)
             results.append(result)
+        except AssociationBudgetExceeded:
+            raise
         except Exception as e:
+            failed_to_build = True
             print(f"FAIL Failed to create fuzzed C_ECHO_RQ #{i}: {e}")
     
     print(f"\nTotal fuzz test cases: {len(results)}")
-    _collect_results(args, results)
 
     # Save if output dir specified
     if args.output:
@@ -971,7 +1392,8 @@ def run_fuzz_packets(args) -> int:
             if args.verbose:
                 print(f"Saved: {filepath}")
     
-    return 0
+    return int(failed_to_build or any(
+        result.verdict is AttackVerdict.TOOL_ERROR for result in results))
 
 
 def run_protocol_fuzzing(args) -> int:
@@ -1000,10 +1422,10 @@ def run_protocol_fuzzing(args) -> int:
     print(f"Running {args.count} fuzzed A-ASSOCIATE-RQ packets against server")
     print()
 
+    all_results = []
     try:
         interesting_count = 0
         monitors = _get_monitors(args)
-        all_results = []
 
         for i, result in enumerate(ProtocolFuzzer.fuzz_association(count=args.count)):
             if not result.payload:
@@ -1112,6 +1534,7 @@ def run_generate_corpus(args) -> int:
         ('Command injection attacks', CommandInjectionAttacks),
         ('Path traversal attacks', PathTraversalAttacks),
         ('CVE attacks', CVEAttacks),
+        ('Fuzzer regression attacks', FuzzerRegressionAttacks),
         ('Protocol attacks', ProtocolAttacks),
         ('Negotiation attacks', NegotiationAttacks),
         ('DIMSE-N attacks', DimseNAttacks),
@@ -1236,27 +1659,29 @@ def _run_catalog(args, catalog, label: str, note: Optional[str] = None) -> int:
     for i, result in enumerate(catalog.all()):
         try:
             _maybe_deliver(args, result, i)
-            print_result(result, args.verbose)
-            results.append(result)
         except AssociationBudgetExceeded:
-            _collect_results(args, results)
             raise
         except Exception as e:
-            print(f"FAIL {result.name}: {e}")
+            result.verdict = AttackVerdict.TOOL_ERROR
+            result.metadata['execution_error'] = f'{type(e).__name__}: {e}'
+            result.monitor_reports.append(MonitorReport(
+                False, 'execution:tool_error', result.metadata['execution_error']))
+        print_result(result, args.verbose)
+        results.append(result)
+        _collect_results(args, [result])
 
     print(f"\nTotal {label.lower()} tests: {len(results)}")
     _print_undelivered(results)
     _print_file_only(results, args)
     if note:
         print(note)
-    _collect_results(args, results)
 
     if args.output:
         os.makedirs(args.output, exist_ok=True)
         for result in results:
             _save_corpus_file(result, args.output)
 
-    return 0
+    return int(any(result.verdict is AttackVerdict.TOOL_ERROR for result in results))
 
 
 def run_parser_attacks(args) -> int:
@@ -1336,12 +1761,12 @@ def run_state_machine_attacks(args) -> int:
                 _run_monitored_test(args, result, target, args.timeout)
             else:
                 result.response, _err = _deliver(args, result, target, args.timeout)
-                result.success = True
+                result.verdict = AttackVerdict.CLEAN
         except AssociationBudgetExceeded:
             _collect_results(args, results)
             raise
         except Exception as e:
-            result.success = False
+            result.verdict = AttackVerdict.TOOL_ERROR
             result.description = f'Failed: {e}'
 
         print_result(result, args.verbose)
@@ -1369,6 +1794,11 @@ def run_memory_attacks(args) -> int:
     return _run_catalog(args, MemoryAttacks, "Memory Attacks")
 
 
+def run_fuzzer_regression_attacks(args) -> int:
+    """Run saved AFL-derived regression payloads."""
+    return _run_catalog(args, FuzzerRegressionAttacks, "Fuzzer Regression Attacks")
+
+
 def run_all_tests(args) -> int:
     """Run every static attack category.
 
@@ -1393,6 +1823,7 @@ def run_all_tests(args) -> int:
         ('Storage SCP Abuse Attacks', run_storage_scp_abuse_attacks),
         ('Command Injection Attacks', run_command_injection_attacks),
         ('Path Traversal Attacks', run_path_traversal_attacks),
+        ('Fuzzer Regression Attacks', run_fuzzer_regression_attacks),
         ('State Machine Attacks', run_state_machine_attacks),
         ('Negotiation Attacks', run_negotiation_attacks),
         ('DIMSE-N Attacks', run_dimse_n_attacks),
@@ -1422,7 +1853,7 @@ def run_all_tests(args) -> int:
         symbol = 'OK' if status == 'PASS' else 'FAIL'
         print(f"{symbol} {name}: {status}")
     
-    return 0
+    return int(any(status != 'PASS' for status in results.values()))
 
 
 def run_command(command: str, args) -> int:
@@ -1439,6 +1870,7 @@ def run_command(command: str, args) -> int:
         'storage_scp_abuse_attacks': run_storage_scp_abuse_attacks,
         'command_injection_attacks': run_command_injection_attacks,
         'path_traversal_attacks': run_path_traversal_attacks,
+        'fuzzer_regression_attacks': run_fuzzer_regression_attacks,
         'negotiation_attacks': run_negotiation_attacks,
         'dimse_n_attacks': run_dimse_n_attacks,
         'state_machine_attacks': run_state_machine_attacks,
@@ -1461,6 +1893,135 @@ def _cmd_corpus(argv: List[str]) -> int:
     p.add_argument('-o', '--out', required=True, help='output directory')
     a = p.parse_args(argv)
     return run_generate_corpus(argparse.Namespace(output=a.out))
+
+
+def _print_media_report(report) -> None:
+    status = 'VALID' if report.valid else 'INVALID'
+    print(f'{status}: {report.profile.identifier} logical File-set')
+    print(f'  Root: {report.root}')
+    print(f'  Instances: {report.instance_count}')
+    print(f'  SOP Classes: {", ".join(report.sop_classes) or "(none)"}')
+    print('  Physical medium: not checked')
+    for issue in report.issues:
+        location = f' [{issue.path}]' if issue.path else ''
+        print(f'  {issue.code}{location}: {issue.message}')
+
+
+def _cmd_media(argv: List[str]) -> int:
+    """`media` subcommand: logical PS3.10/PS3.11 File-set harness."""
+    from .fileset import (
+        MEDIA_PROFILES, FileSetError, FileSetMutation,
+        build_fileset, inspect_fileset, mutate_fileset,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog='c-scare media',
+        description='Build, inspect, or mutate a logical DICOM File-set. '
+                    'Physical media mastering is not performed.')
+    commands = parser.add_subparsers(dest='media_command', required=True)
+
+    build = commands.add_parser(
+        'build', help='create a pydicom-backed DICOMDIR and File-set')
+    build.add_argument('output', help='new or empty File-set root directory')
+    build.add_argument('inputs', nargs='+', help='DICOM files or directories')
+    build.add_argument('--profile', choices=sorted(MEDIA_PROFILES),
+                       default='STD-GEN-CD')
+    build.add_argument('--file-set-id', default='CSCARE')
+    build.add_argument('--file-set-uid', default=None,
+                       help='fixed File-set UID for reproducible media')
+
+    inspect_cmd = commands.add_parser(
+        'inspect', help='validate a logical File-set and DICOMDIR')
+    inspect_cmd.add_argument('path', help='File-set root or DICOMDIR path')
+    inspect_cmd.add_argument('--profile', choices=sorted(MEDIA_PROFILES),
+                             default='STD-GEN-CD')
+    inspect_cmd.add_argument('--sop-class', action='append', default=None,
+                             help='SOP Class declared by the profile user; repeatable')
+
+    mutate = commands.add_parser(
+        'mutate', help='copy a File-set and apply one media mutation')
+    mutate.add_argument('source', help='valid File-set root or DICOMDIR')
+    mutate.add_argument('output', help='new destination directory')
+    mutate.add_argument('mutation', choices=[item.value for item in FileSetMutation])
+    mutate.add_argument('--value', help='override the mutation value')
+    mutate.add_argument('--profile', choices=sorted(MEDIA_PROFILES),
+                        default='STD-GEN-CD')
+
+    from .attacks import FileSetAttacks
+    attack_cases = {case.name: case for case in FileSetAttacks.all()}
+    attacks_cmd = commands.add_parser(
+        'attacks', help='materialize the named File-set attack catalog')
+    attacks_cmd.add_argument('source', help='valid File-set root or DICOMDIR')
+    attacks_cmd.add_argument('output', help='new catalog output directory')
+    attacks_cmd.add_argument(
+        '--attack', action='append', choices=sorted(attack_cases),
+        help='materialize only this named attack; repeatable')
+    attacks_cmd.add_argument('--profile', choices=sorted(MEDIA_PROFILES),
+                             default='STD-GEN-CD')
+
+    args = parser.parse_args(argv)
+    try:
+        if args.media_command == 'build':
+            report = build_fileset(
+                args.inputs, args.output, file_set_id=args.file_set_id,
+                file_set_uid=args.file_set_uid,
+                profile=args.profile)
+            _print_media_report(report)
+            return 0
+        if args.media_command == 'inspect':
+            report = inspect_fileset(
+                args.path, profile=args.profile,
+                declared_sop_classes=args.sop_class)
+            _print_media_report(report)
+            return 0 if report.valid else 1
+        if args.media_command == 'attacks':
+            output = os.path.abspath(os.fspath(args.output))
+            if os.path.exists(output):
+                raise FileSetError(
+                    f'catalog output already exists: {output}')
+            os.makedirs(output)
+            selected = args.attack or sorted(attack_cases)
+            manifest = []
+            for name in selected:
+                case = attack_cases[name]
+                destination = os.path.join(output, name)
+                report = mutate_fileset(
+                    args.source, destination, case.mutation,
+                    value=case.value, profile=args.profile)
+                issue_codes = sorted({issue.code for issue in report.issues})
+                if case.expected_issue not in issue_codes:
+                    raise FileSetError(
+                        f'{name} missed expected issue {case.expected_issue}')
+                manifest.append({
+                    'name': case.name,
+                    'mutation': case.mutation.value,
+                    'description': case.description,
+                    'expected_issue': case.expected_issue,
+                    'reference': case.reference,
+                    'path': case.name,
+                    'observed_issues': issue_codes,
+                })
+                print(f'Created {name}: {case.expected_issue}')
+            with open(os.path.join(output, 'manifest.json'), 'w',
+                      encoding='utf-8') as stream:
+                json.dump({
+                    'profile': args.profile,
+                    'source': os.path.abspath(os.fspath(args.source)),
+                    'physical_media_checked': False,
+                    'attacks': manifest,
+                }, stream, indent=2)
+            print(f'Materialized {len(manifest)} File-set attack(s) in {output}')
+            return 0
+
+        report = mutate_fileset(
+            args.source, args.output, args.mutation,
+            value=args.value, profile=args.profile)
+        _print_media_report(report)
+        print(f'Created intentional mutation: {args.mutation}')
+        return 0
+    except (FileSetError, OSError, ValueError) as exc:
+        print(f'ERROR: {exc}')
+        return 1
 
 
 def _run_hostile_cget(a) -> int:
@@ -1521,7 +2082,7 @@ def _cmd_rogue(argv: List[str]) -> int:
     from .server import RawSCP
     try:
         from .scapy_dicom import DICOM, A_ASSOCIATE_AC, A_ASSOCIATE_RJ, A_ABORT
-        from scapy.packet import raw
+        from scapy.compat import raw
     except Exception as e:  # pragma: no cover - scapy is a hard dependency
         print(f"ERROR: rogue server requires scapy: {e}")
         return 1
@@ -1579,7 +2140,12 @@ def _cmd_workflow(argv: List[str]) -> int:
     try:
         from . import workflows as wf
         from .client import DICOMSession
-        from .scapy_dicom import DEFAULT_TRANSFER_SYNTAX_UID
+        from .scapy_dicom import (
+            DEFAULT_TRANSFER_SYNTAX_UID,
+            STATUS_PENDING,
+            STATUS_PENDING_WARNINGS,
+            STATUS_SUCCESS,
+        )
     except Exception as e:  # pragma: no cover - scapy is a hard dependency
         print(f"ERROR: workflows require scapy: {e}")
         return 1
@@ -1633,6 +2199,10 @@ def _cmd_workflow(argv: List[str]) -> int:
                            help='strict-peer mode: propose the storage SCP role '
                                 '(0x54) and abort the C-GET if the peer does not '
                                 'grant it, instead of accepting objects anyway')
+            q.add_argument('--expect-auth-required', action='store_true',
+                           help='Report an authorization bypass only if strict '
+                                'C-GET actually returns objects without DICOM '
+                                'User Identity authentication')
             q.add_argument('--storage-sop', dest='storage_sops', action='append',
                            default=[], metavar='UID',
                            help='storage SOP class UID to propose scp_role=1 for '
@@ -1643,6 +2213,8 @@ def _cmd_workflow(argv: List[str]) -> int:
 
     a = p.parse_args(argv)
     a.result_collector = []
+    if (a.wfcmd == 'get' and a.expect_auth_required and not a.strict):
+        p.error('--expect-auth-required requires --strict')
 
     if a.wfcmd == 'respond':
         from .responders import WorkflowResponder
@@ -1729,6 +2301,10 @@ def _cmd_workflow(argv: List[str]) -> int:
             print("\nThis target accepted a credential it cannot know, so it is "
                   "not enforcing User Identity Negotiation. That is itself the "
                   "finding; no credential below it is evidence of anything.")
+        if any(r.error for r in results):
+            print("\nCredential run incomplete: one or more attempts failed. "
+                  "See the inconclusive results above.")
+            return 1
         return 0
 
     # find / move / get share the query-building path.
@@ -1749,21 +2325,36 @@ def _cmd_workflow(argv: List[str]) -> int:
                 return 1
             responses = sock.c_find(query, sop_class_uid=find_uid)
             pending = [d for s, d in responses if d is not None]
-            print(f"[+] {len(pending)} matching response(s)")
+            terminal_status = responses[-1][0] if responses else None
+            has_terminal = terminal_status not in (
+                None, STATUS_PENDING, STATUS_PENDING_WARNINGS)
+            prefix = '[+]' if terminal_status == STATUS_SUCCESS else '[!]'
+            print(f"{prefix} {len(pending)} matching response(s)")
             for i, ds in enumerate(pending):
                 print(f"--- response {i} ---")
                 print(ds)
+            if not has_terminal:
+                print("ERROR: C-FIND ended without a terminal DIMSE status")
+                return 1
+            if terminal_status != STATUS_SUCCESS:
+                print(f"ERROR: C-FIND failed with status 0x{terminal_status:04X}")
+                return 1
             return 0
         if a.wfcmd == 'move':
             if not sock.associate({move_uid: [DEFAULT_TRANSFER_SYNTAX_UID]}):
                 print("ERROR: association failed")
                 return 1
             out = sock.c_move(query, a.dest_ae, sop_class_uid=move_uid)
-            print(f"[+] C-MOVE -> {a.dest_ae}: status=0x{(out['status'] or 0):04X} "
+            status = out.get('status')
+            if status is None:
+                print(f"[?] C-MOVE -> {a.dest_ae}: no terminal DIMSE status")
+                return 1
+            prefix = '[+]' if status == STATUS_SUCCESS else '[!]'
+            print(f"{prefix} C-MOVE -> {a.dest_ae}: status=0x{status:04X} "
                   f"completed={out['completed']} failed={out['failed']}")
             print("    (objects delivered to the destination AE; "
                   "retrieve them out-of-band)")
-            return 0
+            return 0 if status == STATUS_SUCCESS else 1
         if a.wfcmd == 'get':
             contexts = {get_uid: [DEFAULT_TRANSFER_SYNTAX_UID]}
             roles = None
@@ -1774,22 +2365,20 @@ def _cmd_workflow(argv: List[str]) -> int:
                 "1.2.840.10008.5.1.4.1.1.2",    # CT Image Storage
                 "1.2.840.10008.5.1.4.1.1.7",    # Secondary Capture Image Storage
             ]
-            if a.strict:
-                # Propose a storage context AND scp_role=1 for each storage SOP
-                # class, so the SCU can receive (and the peer can grant) the
-                # Storage SCP role the C-GET sub-operations need.
-                roles = {}
-                for s in storage_sops:
-                    contexts[s] = [DEFAULT_TRANSFER_SYNTAX_UID]
-                    roles[s] = (0, 1)
+            roles = {}
+            for storage_sop in storage_sops:
+                contexts[storage_sop] = [DEFAULT_TRANSFER_SYNTAX_UID]
+                roles[storage_sop] = (0, 1)
             if not sock.associate(contexts, roles=roles):
                 print("ERROR: association failed")
                 return 1
             out = sock.c_get(query, sop_class_uid=get_uid,
                              strict_role=bool(a.strict))
+            exit_code = 0
             if out.get('aborted'):
                 print(f"[!] C-GET aborted: {out.get('reason')} "
                       f"(negotiated roles: {out.get('negotiated_roles')})")
+                exit_code = 1
                 for s in storage_sops:
                     if out.get('negotiated_roles', {}).get(s, (0, 0))[1] != 1:
                         rn = wf.RoleNegotiationResult(
@@ -1797,11 +2386,23 @@ def _cmd_workflow(argv: List[str]) -> int:
                             granted_scp_role=out.get(
                                 'negotiated_roles', {}).get(s, (0, 0))[1],
                             aborted=True, authenticated=authenticated,
+                            auth_required=bool(a.expect_auth_required),
+                            retrieved_objects=out.get('num_objects', 0),
+                            terminal_status=out.get('status'),
                             negotiated_roles=out.get('negotiated_roles', {}))
                         a.result_collector.append(rn.to_attack_result())
             else:
-                print(f"[+] C-GET: status=0x{(out['status'] or 0):04X} "
-                      f"objects={out['num_objects']}")
+                status = out.get('status')
+                if status is None:
+                    print(f"[?] C-GET: no terminal DIMSE status "
+                          f"objects={out.get('num_objects', 0)}")
+                    exit_code = 1
+                else:
+                    prefix = '[+]' if status == STATUS_SUCCESS else '[!]'
+                    print(f"{prefix} C-GET: status=0x{status:04X} "
+                          f"objects={out.get('num_objects', 0)}")
+                    if status != STATUS_SUCCESS:
+                        exit_code = 1
                 if a.strict:
                     for s in storage_sops:
                         granted = out.get('negotiated_roles', {}).get(s, (0, 0))[1]
@@ -1809,15 +2410,19 @@ def _cmd_workflow(argv: List[str]) -> int:
                             sop_class_uid=s, requested_scp_role=1,
                             granted_scp_role=granted, aborted=False,
                             authenticated=authenticated,
+                            auth_required=bool(a.expect_auth_required),
+                            retrieved_objects=out.get('num_objects', 0),
+                            terminal_status=out.get('status'),
                             negotiated_roles=out.get('negotiated_roles', {}))
                         if rn.is_authz_bypass:
-                            print(f"[!] {s}: storage SCP role granted without "
-                                  f"authentication (authz bypass)")
+                            print(f"[!] {s}: {rn.retrieved_objects} object(s) "
+                                  "retrieved without required authentication "
+                                  "(authz bypass)")
                         a.result_collector.append(rn.to_attack_result())
             if a.sarif and a.result_collector:
                 write_sarif(a.result_collector, a.sarif)
                 print(f"[+] SARIF report written to: {a.sarif}")
-            return 0
+            return exit_code
     return 0
 
 
@@ -1833,6 +2438,14 @@ def _cmd_greybox(argv: List[str]) -> int:
     runp = sub.add_parser('run', help='launch an AFL++/AFLNet fuzz harness')
     runp.add_argument('target', choices=sorted(greybox.TARGETS))
 
+    replay_parser = sub.add_parser('replay', help='replay a message stream at an explicit endpoint')
+    replay_parser.add_argument('input')
+    replay_parser.add_argument('--host', required=True)
+    replay_parser.add_argument('--port', required=True, type=int)
+    replay_parser.add_argument('--timeout', type=float, default=5.0)
+    replay_parser.add_argument('--replayable', action='store_true',
+                               help='Input uses AFLNet length-prefixed message framing')
+
     trp = sub.add_parser('triage', help='triage AFL/AFLNet crashes into SARIF')
     trp.add_argument('crashes', help='AFL/AFLNet output directory or crashes dir')
     trp.add_argument('--binary', action='append', default=[], dest='binaries',
@@ -1841,11 +2454,6 @@ def _cmd_greybox(argv: List[str]) -> int:
                           'file targets: a SAND sanitizer worker (repeat for '
                           'several sanitizers). For --net: the instrumented '
                           'DICOM server.')
-    trp.add_argument('--auto', action='store_true',
-                     help='recover the replay command from AFL\'s own '
-                          'cmdline/fuzzer_setup metadata in the output tree, '
-                          'including any SAND worker the campaign used, '
-                          'instead of naming --binary/--arg by hand')
     trp.add_argument('--sand', metavar='BINNAME',
                      help='auto-discover SAND sanitizer-worker binaries named '
                           'BINNAME under fuzz/build-san-*/ and triage through '
@@ -1860,6 +2468,8 @@ def _cmd_greybox(argv: List[str]) -> int:
                           '(file targets only)')
     trp.add_argument('--sarif', help='write a SARIF v2.1.0 report here')
     trp.add_argument('--timeout', type=float, default=10.0)
+    trp.add_argument('--input-mode', choices=['file', 'stdin-desock'], default='file')
+    trp.add_argument('--preload', help='Desocket library for explicit stdin-desock replay')
     trp.add_argument('--include-queue', action='store_true',
                      help='also triage queue inputs - required to catch '
                           'leak-class bugs, which do not crash')
@@ -1869,7 +2479,21 @@ def _cmd_greybox(argv: List[str]) -> int:
     a = p.parse_args(argv)
 
     if a.gbcmd == 'run':
-        return greybox.run(a.target)
+        try:
+            return greybox.run(a.target)
+        except (OSError, ValueError) as exc:
+            print(f'ERROR: {exc}')
+            return 1
+    if a.gbcmd == 'replay':
+        try:
+            responses = greybox.replay_stream(
+                a.input, a.host, a.port, timeout=a.timeout, replayable=a.replayable)
+        except (OSError, ValueError) as exc:
+            print(f'ERROR: replay failed: {exc}')
+            return 1
+        print(f'Replayed {len(responses)} message(s); '
+              f'{sum(response is not None for response in responses)} response(s) observed')
+        return 0
 
     if a.net:
         if not a.binaries:
@@ -1882,14 +2506,6 @@ def _cmd_greybox(argv: List[str]) -> int:
         cmds = [[b] for b in a.binaries]
     else:
         cmds = [[b] + a.args for b in a.binaries]
-        if a.auto:
-            discovered = greybox.discover_replay_commands(a.crashes)
-            if not discovered:
-                print(f"WARNING: no AFL cmdline/fuzzer_setup metadata under "
-                      f"{a.crashes} - pass --binary/--arg explicitly")
-            for cmd in discovered:
-                print(f"Discovered replay command: {' '.join(cmd)}")
-            cmds += [cmd for cmd in discovered if cmd not in cmds]
         if a.sand:
             workers = greybox.find_san_workers(a.sand)
             if not workers:
@@ -1904,18 +2520,24 @@ def _cmd_greybox(argv: List[str]) -> int:
     results = greybox.triage_to_sarif(
         a.crashes, cmds=cmds, net_target=a.net, sarif_path=a.sarif,
         timeout=a.timeout, include_queue=a.include_queue,
-        include_hangs=a.include_hangs)
-    detected = sum(1 for r in results if r.success)
+        include_hangs=a.include_hangs, input_mode=a.input_mode, preload=a.preload)
+    detected = sum(1 for r in results
+                   if r.verdict is AttackVerdict.FINDING)
     print(f"\nTriaged {len(results)} fuzz input(s); "
           f"{detected} reproduced a sanitizer/crash finding")
     for r in results:
-        mark = '!' if r.success else ('.' if cmds else '?')
+        mark = {
+            AttackVerdict.FINDING: '!',
+            AttackVerdict.CLEAN: '.',
+            AttackVerdict.INCONCLUSIVE: '?',
+            AttackVerdict.TOOL_ERROR: 'x',
+        }[r.verdict]
         print(f"  {mark} {r.name} ({r.metadata.get('size', 0)} bytes)")
         for report in r.monitor_reports:
             print(f"      {report.finding_type}: {report.description}")
     if a.sarif:
         print(f"\nSARIF report written to: {a.sarif}")
-    return 0
+    return int(any(result.verdict is AttackVerdict.TOOL_ERROR for result in results))
 
 
 def main(argv: Optional[List[str]] = None):
@@ -1925,12 +2547,14 @@ def main(argv: Optional[List[str]] = None):
 
     # Matrix subcommands. With no subcommand, fall through to black-box DAST
     # mode (the --ip/--port/--category flag interface below).
-    if argv and argv[0] in ('rogue', 'corpus', 'greybox', 'wf', 'dast'):
+    if argv and argv[0] in ('rogue', 'corpus', 'media', 'greybox', 'wf', 'dast'):
         sub = argv[0]
         if sub == 'rogue':
             return _cmd_rogue(argv[1:])
         if sub == 'corpus':
             return _cmd_corpus(argv[1:])
+        if sub == 'media':
+            return _cmd_media(argv[1:])
         if sub == 'greybox':
             return _cmd_greybox(argv[1:])
         if sub == 'wf':
@@ -1976,6 +2600,7 @@ def main(argv: Optional[List[str]] = None):
         '--category',
         choices=['parser', 'protocol', 'memory', 'logic', 'storage_abuse',
              'command_injection', 'path_traversal', 'state_machine', 'cve',
+               'fuzzer_regression',
              'negotiation', 'dimse_n', 'fuzz_packet', 'live_fuzz', 'all'],
         help='Test category to run (if not specified, runs all)'
     )
@@ -1997,6 +2622,16 @@ def main(argv: Optional[List[str]] = None):
         type=float,
         default=10.0,
         help='Timeout for network operations (default: 10.0)'
+    )
+
+    parser.add_argument(
+        '--post-test-delay',
+        dest='post_test_delay',
+        type=float,
+        default=0.0,
+        help='Delay in seconds after each delivery before evaluating monitors '
+             '(e.g., 2.5 to cover asynchronous background import/volume timers '
+             'such as an SCP import-service timeout).'
     )
     
     parser.add_argument(
@@ -2030,6 +2665,10 @@ def main(argv: Optional[List[str]] = None):
         '--dicomweb-token',
         metavar='TOKEN',
         help='Bearer token for the DICOMweb endpoint.')
+    parser.add_argument(
+        '--allow-mixed-transports', action='store_true',
+        help='With --dicomweb-url, also send raw protocol/sequence cases to the '
+             'explicit --ip/--port DIMSE endpoint.')
     parser.add_argument(
         '--insecure',
         action='store_true',
@@ -2088,15 +2727,90 @@ def main(argv: Optional[List[str]] = None):
 
     parser.add_argument(
         '--cstore-file',
-        metavar='FILE',
+        metavar='FILE_OR_DIR',
         default=None,
-        help='Known-good Part-10 DICOM file to carry the catalog. Dataset-shaped '
-             'attacks are overlaid on a copy of this object instead of riding a '
-             'tiny synthetic dataset, so payloads survive an SCP that rejects '
-             'objects missing device-specific required elements. Each delivered '
-             'copy gets a fresh Study/Series/SOP Instance UID.'
+        help='Known-good Part-10 DICOM file or directory to use as the C-STORE '
+             'baseline. A directory is grouped into one DICOM series and each '
+             'dataset-shaped C-STORE attack sends a small same-study/same-series '
+             'volume instead of a one-slice object.'
     )
 
+    parser.add_argument(
+        '--cstore-list-series',
+        action='store_true',
+        help='List readable homogeneous DICOM series under --cstore-file and exit. '
+             'Use this before a DAST run when the carrier folder contains many studies.'
+    )
+
+    parser.add_argument(
+        '--cstore-study-uid',
+        dest='cstore_study_uid',
+        metavar='UID',
+        default=None,
+        help='Only use a directory carrier series with this Study Instance UID.'
+    )
+
+    parser.add_argument(
+        '--cstore-series-uid',
+        dest='cstore_series_uid',
+        metavar='UID',
+        default=None,
+        help='Only use a directory carrier series with this Series Instance UID.'
+    )
+
+    parser.add_argument(
+        '--cstore-modality',
+        dest='cstore_modality',
+        metavar='MODALITY',
+        default=None,
+        help='Only use a directory carrier series with this Modality, e.g. CT or MR.'
+    )
+
+    parser.add_argument(
+        '--cstore-sop-class',
+        dest='cstore_sop_class',
+        metavar='UID',
+        default=None,
+        help='Only use a directory carrier series with this SOP Class UID.'
+    )
+
+    parser.add_argument(
+        '--cstore-volume-slices',
+        dest='cstore_volume_slices',
+        type=int,
+        default=DEFAULT_CSTORE_VOLUME_SLICES,
+        help='Number of clean display slices to send per C-STORE test when '
+             '--cstore-file is a directory (default: 3). Ignored for a single file.'
+    )
+
+    parser.add_argument(
+        '--cstore-min-volume-slices',
+        dest='cstore_min_volume_slices',
+        type=int,
+        default=None,
+        help='Minimum homogeneous source-series slice count required when '
+             '--cstore-file is a directory (default: same as --cstore-volume-slices).'
+    )
+
+    parser.add_argument(
+        '--cstore-volume-window',
+        dest='cstore_volume_window',
+           choices=['auto', 'first', 'middle', 'last'],
+           default='auto',
+        help='Which contiguous slice window to use from the selected source series '
+               '(default: auto, currently the middle window).'
+    )
+
+    parser.add_argument(
+        '--cstore-attack-placement',
+        dest='cstore_attack_placement',
+          choices=['auto', 'separate', 'inline-first', 'inline-middle', 'inline-last'],
+          default='auto',
+        help='Where to put the malicious object for directory-backed C-STORE tests. '
+                 'auto uses attack metadata: disruptive polyglot/AFL/storage-pressure '
+                 'payloads are separate, ordinary field mutations inline in the display '
+                 'volume. Explicit values override auto for experiments.'
+    )
 
     parser.add_argument(
         '--mutate',
@@ -2159,6 +2873,15 @@ def main(argv: Optional[List[str]] = None):
     )
 
     args = parser.parse_args(argv)
+    if args.allow_mixed_transports and not any(
+            value == '--ip' or value.startswith('--ip=') for value in argv):
+        parser.error('--allow-mixed-transports requires an explicit --ip')
+    if args.cstore_volume_slices < 1:
+        parser.error("--cstore-volume-slices must be at least 1")
+    if args.cstore_min_volume_slices is not None and args.cstore_min_volume_slices < 1:
+        parser.error("--cstore-min-volume-slices must be at least 1")
+    if args.cstore_list_series:
+        return _print_cstore_series(args)
 
     # Build target string
     args.target = f"{args.ip}:{args.port}"
@@ -2173,6 +2896,7 @@ def main(argv: Optional[List[str]] = None):
         'storage_abuse': 'storage_scp_abuse_attacks',
         'command_injection': 'command_injection_attacks',
         'path_traversal': 'path_traversal_attacks',
+        'fuzzer_regression': 'fuzzer_regression_attacks',
         'negotiation': 'negotiation_attacks',
         'dimse_n': 'dimse_n_attacks',
         'state_machine': 'state_machine_attacks',
@@ -2207,11 +2931,27 @@ def main(argv: Optional[List[str]] = None):
     # under a wall of per-attack output.
     if args.cstore_file:
         try:
-            carrier = _get_cstore_file_context(args)
+            selection = _get_cstore_file_selection(args)
         except CarrierError as exc:
             print(f"ERROR: --cstore-file: {exc}")
             return 1
-        print(f"Carrier: {carrier.path}")
+        if selection is None:
+            print("ERROR: --cstore-file did not resolve to a carrier")
+            return 1
+        carrier = selection.primary
+        print(f"Carrier: {selection.path}")
+        if selection.is_volume:
+            print(f"  Display volume slices per C-STORE test: {len(selection.carriers)}")
+            print(f"  Source series slices: {selection.source_slices}")
+            print(f"  Minimum source slices: {selection.min_slices}")
+            print(f"  Slice window: {selection.window}")
+            print(f"  Attack placement: {_cstore_attack_placement(args)}")
+            if selection.series_key:
+                _study, series, sop_class, transfer = selection.series_key[:4]
+                print(f"  Selected Series: {series}")
+                print(f"  Series SOP Class: {sop_class}")
+                print(f"  Series Transfer Syntax: {transfer}")
+            print(f"  First slice: {carrier.path}")
         print(f"  Encoding: {carrier.transfer_syntax}"
               + ("  (sniffed - the file has no File Meta Information)"
                  if carrier.sniffed_encoding else ""))
@@ -2231,60 +2971,65 @@ def main(argv: Optional[List[str]] = None):
         print(f"Association budget: {args.max_associations}")
         print()
 
-    if args.asan_binary:
-        asan_port = args.asan_port or args.port
-        cmd = [args.asan_binary, str(asan_port)]
-        proc = InstrumentedProcess(cmd)
-        proc.start()
-        time.sleep(1.0)
-
-        if not proc.is_alive():
-            log = proc.get_full_log()
-            print(f"ERROR: ASan binary failed to start: {log[:500]}")
-            return 1
-
-        args._managed_process = proc
-        args._monitors = [
-            SanitizerMonitor(proc),
-            ProcessMonitor(proc),
-            ProtocolMonitor(),
-        ]
-        if getattr(args, 'verify_retrieval', False):
-            args._monitors.append(PipelineMonitor())
-        args.target = f"{args.ip}:{asan_port}"
-        print(f"Monitors: SanitizerMonitor, ProcessMonitor, ProtocolMonitor")
-        print(f"Target: {args.target} (ASan-instrumented)")
-        print()
-    else:
-        args._monitors = [ProtocolMonitor()]
-        if getattr(args, 'verify_retrieval', False):
-            args._monitors.append(PipelineMonitor())
-        print("Monitors: " + ", ".join(type(m).__name__
-                                       for m in args._monitors)
-              + " (black-box)")
-        print(f"Target: {args.target}")
-        print()
-
-    if args.cstore_smoke and not args.dry_run:
-        host, port = args.target.rsplit(':', 1)
-        _charge_associations(args, 1)
-        smoke_rc = _run_cstore_smoke(args, (host, int(port)))
-        print()
-        if smoke_rc != 0:
-            return smoke_rc
-
+    termination_reason = None
     try:
-        ret = run_command(command, args)
+        if args.asan_binary and not args.dry_run:
+            asan_port = args.asan_port or args.port
+            cmd = [args.asan_binary, str(asan_port)]
+            proc = InstrumentedProcess(cmd)
+            args._managed_process = proc
+            proc.start()
+            time.sleep(1.0)
+
+            if not proc.is_alive():
+                log = proc.get_full_log()
+                raise RuntimeError(f'ASan binary failed to start: {log[:500]}')
+
+            args._monitors = [
+                SanitizerMonitor(proc),
+                ProcessMonitor(proc),
+                ProtocolMonitor(),
+            ]
+            if getattr(args, 'verify_retrieval', False):
+                args._monitors.append(PipelineMonitor())
+            args.target = f"{args.ip}:{asan_port}"
+            print(f"Monitors: SanitizerMonitor, ProcessMonitor, ProtocolMonitor")
+            print(f"Target: {args.target} (ASan-instrumented)")
+            print()
+        else:
+            monitors: List[BaseMonitor] = [ProtocolMonitor()]
+            if getattr(args, 'verify_retrieval', False):
+                monitors.append(PipelineMonitor())
+            args._monitors = monitors
+            print("Monitors: " + ", ".join(type(m).__name__
+                                           for m in args._monitors)
+                  + " (black-box)")
+            print(f"Target: {args.target}")
+            print()
+
+        smoke_rc = 0
+        if args.cstore_smoke and not args.dry_run:
+            host, port = args.target.rsplit(':', 1)
+            smoke_payloads = _cstore_file_payloads_for_result(args, None)
+            _charge_associations(args, len(smoke_payloads or [None]))
+            smoke_rc = _run_cstore_smoke(args, (host, int(port)))
+            print()
+        ret = smoke_rc or run_command(command, args)
+        if smoke_rc:
+            termination_reason = 'C-STORE smoke failed; catalog was not executed'
     except AssociationBudgetExceeded as e:
         # Not a failure: the run stopped exactly where it was told to. Results
         # gathered so far are still collected and reported below.
         print(f"\nSTOPPED: {e}")
+        termination_reason = str(e)
         ret = 0
     except KeyboardInterrupt:
         print("\nInterrupted by user")
+        termination_reason = 'Interrupted by user'
         ret = 130
     except Exception as e:
         print(f"\nERROR: {e}")
+        termination_reason = f'{type(e).__name__}: {e}'
         if args.verbose:
             import traceback
             traceback.print_exc()
@@ -2306,8 +3051,10 @@ def main(argv: Optional[List[str]] = None):
         print(f"Monitor Summary: {detected_count}/{total} tests triggered detections")
         print(f"{'='*50}")
 
-    if args.sarif and args.result_collector:
-        write_sarif(args.result_collector, args.sarif)
+    if args.sarif:
+        write_sarif(args.result_collector, args.sarif,
+                    execution_successful=ret == 0,
+                    run_reason=termination_reason or getattr(args, '_partial_reason', None))
         print(f"\nSARIF report written to: {args.sarif}")
 
     return ret

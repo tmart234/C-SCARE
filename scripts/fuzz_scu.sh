@@ -69,7 +69,7 @@ if [[ -z "${CSCARE_PRINT_ARGV:-}" ]]; then
         python3 - "${SEEDS_DIR}" <<'PY'
 import sys
 from c_scare.scapy_dicom import DICOM, A_ASSOCIATE_AC, A_ABORT
-from scapy.packet import raw
+from scapy.compat import raw
 out = sys.argv[1]
 with open(f"{out}/assoc_ac.raw", "wb") as f:
     f.write(raw(DICOM() / A_ASSOCIATE_AC()))

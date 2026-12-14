@@ -119,6 +119,7 @@ from c_scare.scapy_dicom import (
     _uid_to_bytes_raw,
 )
 from c_scare.client import DICOMSession
+from c_scare.client import DICOMSession
 
 
 # =============================================================================
@@ -870,6 +871,28 @@ class TestVariableItemBindLayers:
         parsed = DICOMVariableItem(raw)
         assert parsed[DICOMMaximumLength].max_pdu_length == 32768
 
+    def test_zero_maximum_length_uses_local_chunk_ceiling(self, monkeypatch):
+        session = DICOMSession('127.0.0.1', 104, 'SCP')
+        unlimited = DICOMVariableItem() / DICOMMaximumLength(max_pdu_length=0)
+        monkeypatch.setattr(
+            'c_scare.client.iter_user_info_subitems',
+            lambda *args: [unlimited])
+
+        session._parse_max_pdu_length(DICOM() / A_ASSOCIATE_AC())
+
+        assert session.max_pdu_length == session._proposed_max_pdu
+
+    def test_nonpositive_fragment_capacity_fails_before_send(self):
+        session = DICOMSession('127.0.0.1', 104, 'SCP')
+        session.max_pdu_length = 0
+        sent = []
+        session.send = sent.append
+
+        with pytest.raises(ValueError, match='no room for DIMSE data'):
+            session._send_command_and_data(1, b'command', b'dataset')
+
+        assert sent == []
+
     def test_user_information_bind_layers(self):
         """DICOMVariableItem() / DICOMUserInformation() should auto-set item_type=0x50."""
         max_len = DICOMVariableItem() / DICOMMaximumLength(max_pdu_length=16384)
@@ -1500,9 +1523,7 @@ class TestConstants:
         assert PATIENT_ROOT_QR_FIND_SOP_CLASS_UID == "1.2.840.10008.5.1.4.1.2.1.1"
         assert PATIENT_ROOT_QR_MOVE_SOP_CLASS_UID == "1.2.840.10008.5.1.4.1.2.1.2"
         assert PATIENT_ROOT_QR_GET_SOP_CLASS_UID == "1.2.840.10008.5.1.4.1.2.1.3"
-        # PS3.4 Annex K: Modality Worklist Information Model - FIND. Not
-    # 1.2.840.10008.5.1.4.32.1, which is the retired General Purpose Worklist.
-    assert MODALITY_WORKLIST_FIND_SOP_CLASS_UID == "1.2.840.10008.5.1.4.31"
+        assert MODALITY_WORKLIST_FIND_SOP_CLASS_UID == "1.2.840.10008.5.1.4.31"
 
 
 # =============================================================================
@@ -1652,3 +1673,103 @@ class TestRoleNegotiation:
         sock = DICOMSession("127.0.0.1", 11112, "X", "Y")
         sock._parse_negotiated_roles(ac)
         assert sock.negotiated_roles.get("1.2.840.10008.5.1.4.1.1.7") == (0, 1)
+
+
+class TestScapyContribParity:
+    """Verify full parity with scapy.contrib.dicom (tmart234/scapy)."""
+
+    def test_dimse_dispatch_hook_dissects_generic_dimse_packet(self):
+        raw_echo = bytes(C_ECHO_RQ(message_id=77))
+        dissected = DIMSEPacket(raw_echo)
+        assert isinstance(dissected, C_ECHO_RQ)
+        assert dissected.message_id == 77
+        assert dissected.command_group_length == len(raw_echo) - 12
+
+    def test_dimse_command_group_length_override(self):
+        forged = C_ECHO_RQ(command_group_length=0xDEADBEEF, message_id=9)
+        encoded = bytes(forged)
+        assert struct.unpack("<HHI", encoded[:8]) == (0x0000, 0x0000, 4)
+        assert struct.unpack("<I", encoded[8:12])[0] == 0xDEADBEEF
+        parsed = DIMSEPacket(encoded)
+        assert isinstance(parsed, C_ECHO_RQ)
+        assert parsed.command_group_length == 0xDEADBEEF
+
+    def test_optional_dimse_response_fields_round_trip(self):
+        rsp = C_STORE_RSP(
+            message_id_responded=5,
+            status=0xA900,
+            offending_element=[(0x0008, 0x0016), (0x0010, 0x0020)],
+            error_comment=b"Dataset does not match SOP Class",
+        )
+        parsed = DIMSEPacket(bytes(rsp))
+        assert isinstance(parsed, C_STORE_RSP)
+        assert parsed.status == 0xA900
+        assert parsed.offending_element == [(0x0008, 0x0016), (0x0010, 0x0020)]
+        assert parsed.error_comment == b"Dataset does not match SOP Class"
+
+        # Also verify integer tag form in DICOMATField
+        rsp_int_tags = C_FIND_RSP(
+            message_id_responded=6,
+            status=0xA900,
+            offending_element=[0x00100020],
+        )
+        parsed_int = DIMSEPacket(bytes(rsp_int_tags))
+        assert parsed_int.offending_element == [(0x0010, 0x0020)]
+
+    def test_dicom_build_p_data_tf_and_answers(self):
+        from c_scare import dicom_build_p_data_tf
+
+        req_pdu = next(dicom_build_p_data_tf(1, C_ECHO_RQ(message_id=42)))
+        rsp_pdu = next(dicom_build_p_data_tf(1, C_ECHO_RSP(message_id_responded=42)))
+        other_rsp_pdu = next(dicom_build_p_data_tf(1, C_ECHO_RSP(message_id_responded=99)))
+
+        req = DICOM(bytes(req_pdu))
+        rsp = DICOM(bytes(rsp_pdu))
+        other_rsp = DICOM(bytes(other_rsp_pdu))
+
+        assert rsp.answers(req) == 1
+        assert other_rsp.answers(req) == 0
+
+        # Fragmenting generator check (PS3.8 Annex E even-length fragments)
+        command = C_STORE_RQ(message_id=1)
+        pdus = [DICOM(bytes(pdu)) for pdu in
+                dicom_build_p_data_tf(3, command, b"D" * 25, max_pdu_length=17)]
+        pdvs = [pdu[PresentationDataValueItem] for pdu in pdus]
+        assert [len(pdv.data) for pdv in pdvs if not pdv.is_command] == [10, 10, 5]
+
+    def test_c_cancel_rq_dual_attribute_and_hashret_none_safety(self):
+        c1 = C_CANCEL_RQ(message_id_responded=12)
+        assert c1.message_id_responded == 12
+        assert c1.message_id_being_responded_to == 12
+
+        c2 = C_CANCEL_RQ(message_id_being_responded_to=34)
+        assert c2.message_id_responded == 34
+        assert c2.message_id_being_responded_to == 34
+
+        # Truncated DIMSE packet with missing message_id must not crash hashret()
+        truncated = C_ECHO_RQ(b"\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00")
+        assert truncated.message_id is None
+        assert truncated.hashret() == b"\x00\x00"
+
+    def test_implementation_version_name_dual_attribute_support(self):
+        pkt1 = DICOMImplementationVersionName(version_name=b"SCAPY_1_0")
+        assert pkt1.version_name == b"SCAPY_1_0"
+        assert pkt1.implementation_version_name == b"SCAPY_1_0"
+
+        pkt2 = DICOMImplementationVersionName(implementation_version_name=b"CSCARE_2_0")
+        assert pkt2.version_name == b"CSCARE_2_0"
+        assert pkt2.implementation_version_name == b"CSCARE_2_0"
+
+        dissected = DICOMVariableItem(bytes(DICOMVariableItem() / pkt1))[
+            DICOMImplementationVersionName
+        ]
+        assert dissected.version_name == b"SCAPY_1_0"
+        assert dissected.implementation_version_name == b"SCAPY_1_0"
+
+    def test_tcp_reassemble_handles_complete_and_partial_pdu(self):
+        pdu = bytes(DICOM() / A_RELEASE_RQ())
+        assert DICOM.tcp_reassemble(pdu[:4], {}, {}) is None
+        pkt = DICOM.tcp_reassemble(pdu, {}, {})
+        assert pkt is not None
+        assert pkt.haslayer(A_RELEASE_RQ)
+

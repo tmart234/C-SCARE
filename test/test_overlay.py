@@ -98,6 +98,23 @@ def _reference_image():
     return os.path.join(os.path.dirname(bundled_paths()[0]), 'CT_small.dcm')
 
 
+def test_duplicate_tag_attack_remains_duplicated_on_carrier():
+    result = attack_catalog.ParserAttacks.duplicate_tag()
+    carried = _carry(_reference_image(), result)
+    parsed = Carrier.from_dataset(carried.dataset, carried.transfer_syntax)
+    names = [carried.dataset[element.value_start:element.end]
+             for element in parsed.elements if element.tag == 0x00100010]
+    assert names == [b'Doe^John', b'Evil^Patient']
+
+
+def test_descending_tag_attack_keeps_its_declared_order():
+    result = attack_catalog.ParserAttacks.tag_out_of_order()
+    carried = _carry(_reference_image(), result)
+    parsed = Carrier.from_dataset(carried.dataset, carried.transfer_syntax)
+    tags = [element.tag for element in parsed.elements]
+    assert tags.index(0x0020000D) < tags.index(0x00100010)
+
+
 # ---------------------------------------------------------------------------
 # The carrier is the operator's object
 # ---------------------------------------------------------------------------

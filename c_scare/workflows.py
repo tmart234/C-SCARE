@@ -84,17 +84,10 @@ class RoleNegotiationResult:
     """Outcome of a strict-peer C-GET role negotiation, convertible to the
     catalog AttackResult so it rides the same SARIF path.
 
-    Both outcomes can be reportable, for opposite reasons:
-
-    * ``aborted=True`` — the peer withheld the storage SCP role, so the C-GET
-      could not proceed. Interop failure; ``success=False`` (SARIF ``error``).
-    * granted to an *unauthenticated* requestor (``authenticated=False``) — the
-      peer handed an anonymous SCU the Storage SCP role, which is what lets a
-      C-GET pull objects back. That is an authorization finding in its own
-      right, reported as ``authz_bypass`` with ``success=True``.
-
-    A grant to a requestor that *did* authenticate is normal operation and is
-    recorded without being flagged.
+    Role selection only negotiates DIMSE roles; it is not an authorization
+    decision. An authorization finding therefore requires both a configured
+    expectation that authentication is mandatory and evidence that at least
+    one object was actually disclosed without it.
     """
 
     sop_class_uid: str
@@ -103,35 +96,41 @@ class RoleNegotiationResult:
     aborted: bool = False
     authenticated: bool = False
     negotiated_roles: Dict[str, Any] = field(default_factory=dict)
+    auth_required: bool = False
+    retrieved_objects: int = 0
+    terminal_status: Optional[int] = None
 
     @property
     def is_authz_bypass(self) -> bool:
-        """The peer granted the storage SCP role without authenticating us."""
-        return (not self.aborted
-                and int(self.granted_scp_role) == 1
-                and not self.authenticated)
+        """Objects were disclosed despite an asserted authentication policy."""
+        return (self.auth_required
+                and not self.aborted
+                and not self.authenticated
+                and self.retrieved_objects > 0)
 
     def to_attack_result(self):
         """Adapt to ``attacks.AttackResult`` for SARIF output."""
-        from .attacks import AttackResult
+        from .results import AttackResult, AttackVerdict
         category = "role-negotiation"
-        success = None
+        verdict = AttackVerdict.INCONCLUSIVE
         expected = ("Peer should grant scp_role=1 for the storage SOP "
                     "class so a C-GET SCU can receive objects")
         if self.aborted:
             desc = (f"Peer withheld the storage SCP role for {self.sop_class_uid} "
                     f"(requested scp_role={self.requested_scp_role}, "
                     f"granted={self.granted_scp_role}); C-GET aborted")
-            success = False
         elif self.is_authz_bypass:
             category = "authz_bypass"
-            desc = (f"Peer granted the storage SCP role for {self.sop_class_uid} "
-                    f"to an unauthenticated requestor (scp_role="
-                    f"{self.granted_scp_role}); a C-GET SCU can retrieve "
-                    f"objects with no credentials")
-            expected = ("Peer should require authentication before granting "
-                        "scp_role=1 for a storage SOP class")
-            success = True
+            desc = (f"Peer disclosed {self.retrieved_objects} object(s) for "
+                f"{self.sop_class_uid} without the required authentication")
+            expected = ("Peer should reject retrieval before disclosing objects "
+                "when authentication is required")
+            verdict = AttackVerdict.FINDING
+        elif self.retrieved_objects and not self.authenticated:
+            desc = (f"Peer disclosed {self.retrieved_objects} object(s) for "
+                f"{self.sop_class_uid} without DICOM User Identity; no "
+                "authentication policy was asserted, so this is not "
+                "classified as a bypass")
         else:
             desc = (f"Peer granted the storage SCP role for {self.sop_class_uid} "
                     f"(scp_role={self.granted_scp_role})")
@@ -146,9 +145,12 @@ class RoleNegotiationResult:
                 "requested_scp_role": self.requested_scp_role,
                 "granted_scp_role": self.granted_scp_role,
                 "authenticated": self.authenticated,
+                "auth_required": self.auth_required,
+                "retrieved_objects": self.retrieved_objects,
+                "terminal_status": self.terminal_status,
                 "negotiated_roles": dict(self.negotiated_roles),
             },
-            success=success,
+            verdict=verdict,
         )
 
 
@@ -163,16 +165,21 @@ class HostileObservation:
     description: str
     category: str = "hostile-scu"
     monitor_reports: List[Any] = field(default_factory=list)
+    # Compatibility input for callers predating AttackVerdict.
     success: Optional[bool] = None
     detail: Dict[str, Any] = field(default_factory=dict)
+    verdict: Optional[Any] = None
 
     def to_attack_result(self):
         """Adapt to ``attacks.AttackResult`` for SARIF output."""
-        from .attacks import AttackResult
-        success = self.success
-        if success is None and any(getattr(r, "detected", False)
-                                   for r in self.monitor_reports):
-            success = True
+        from .results import AttackResult, AttackVerdict
+        explicit = AttackVerdict(self.verdict) if self.verdict is not None else None
+        legacy = AttackVerdict.from_success(self.success)
+        if explicit is not None and self.success is not None and explicit is not legacy:
+            raise ValueError('conflicting hostile-observation verdict and success')
+        verdict = explicit or legacy
+        if any(getattr(r, "detected", False) for r in self.monitor_reports):
+            verdict = AttackVerdict.FINDING
         return AttackResult(
             name=self.name,
             category=self.category,
@@ -180,7 +187,7 @@ class HostileObservation:
             description=self.description,
             expected_behavior="Client should handle hostile server input safely",
             metadata=dict(self.detail),
-            success=success,
+            verdict=verdict,
             monitor_reports=list(self.monitor_reports),
         )
 
@@ -231,9 +238,8 @@ class CredResult:
     aet_problem: bool = False
     #: Transport failure - no DICOM answer was received (see AETResult.error).
     error: Optional[str] = None
-    #: False once the baseline probe shows the target accepts a credential it
-    #: cannot possibly know, i.e. it is not checking identity at all. None when
-    #: no baseline was run.
+    #: False when a synthetic identity or same-user password is accepted.
+    #: None when calibration was disabled or inconclusive.
     identity_enforced: Optional[bool] = None
     #: True only for a credential this target actually validated. An accepted
     #: association is NOT evidence on its own: User Identity Negotiation is
@@ -291,7 +297,7 @@ def build_query(level: str = "study",
         raise ValueError(
             f"unknown query level {level!r}; expected one of "
             f"{sorted(_QR_LEVEL)}")
-    ds / Element(0x0008, 0x0052, "CS", _QR_LEVEL[key])  # QueryRetrieveLevel
+    ds.add(0x0008, 0x0052, "CS", _QR_LEVEL[key])  # QueryRetrieveLevel
 
     def _coerce(key):
         # Returns (group, element, vr)
@@ -305,11 +311,11 @@ def build_query(level: str = "study",
 
     for key in (return_keys or []):
         g, e, vr = _coerce(key)
-        ds / Element(g, e, vr, "")
+        ds.add(g, e, vr, "")
 
     for key, value in (match_keys or {}).items():
         g, e, vr = _coerce(key)
-        ds / Element(g, e, vr, value)
+        ds.add(g, e, vr, value)
 
     return ds
 
@@ -359,7 +365,7 @@ def ae_brute(ip: str, port: int, aets: Sequence[str],
                     results.append(AETResult(
                         aet=aet, accepted=False, reject=rj,
                         reason=classify_reject(rj),
-                        aet_recognized=not reject_is_called_aet_unrecognized(rj),
+                        aet_recognized=False,
                     ))
         except Exception as exc:
             results.append(AETResult(
@@ -397,6 +403,12 @@ def cred_brute(ip: str, port: int, called_ae: str,
     marked ``identity_enforced=False`` with ``credential_verified=False``.
     ``credential_verified`` is the field to report on; ``accepted`` only
     records what the association did.
+
+    For type 2, an accepted candidate also gets a same-username, synthetic-
+    password probe before it can be verified. This distinguishes password
+    validation from a target that only recognizes the username. These extra
+    attempts have ``is_baseline=True`` and can contribute to account lockouts.
+    ``baseline=False`` disables both kinds of calibration.
 
     ``creds`` is a sequence of ``(username, passcode)`` (passcode ignored for
     non-type-2 identities, where ``username`` carries the token bytes).
@@ -447,9 +459,10 @@ def cred_brute(ip: str, port: int, called_ae: str,
         # labelled so it is recognizable in the target's logs.
         probe_user = f"c-scare-baseline-{uuid.uuid4().hex[:16]}"
         probe = _attempt(probe_user, uuid.uuid4().hex, is_baseline=True)
-        if probe.error is None:
-            # Only conclusive when the peer actually answered.
-            identity_enforced = not probe.accepted
+        if probe.error is None and probe.accepted:
+            identity_enforced = False
+        elif probe.reject == {'result': 2, 'source': 2, 'reason': 1}:
+            identity_enforced = True
         probe.identity_enforced = identity_enforced
         results.append(probe)
         if identity_enforced is False:
@@ -469,8 +482,25 @@ def cred_brute(ip: str, port: int, called_ae: str,
         # discriminates. A Type 0x59 response is the affirmative signal; with a
         # passing baseline, an accepted association is sufficient evidence.
         attempt.credential_verified = bool(
-            attempt.accepted and identity_enforced is not False)
+            attempt.accepted and (
+                identity_enforced is True
+                or attempt.server_response is not None
+            ))
         results.append(attempt)
+        if baseline and identity_type == 2 and attempt.accepted and identity_enforced is True:
+            probe_password = uuid.uuid4().hex
+            if probe_password == passcode:
+                probe_password += '-invalid'
+            password_probe = _attempt(username, probe_password, is_baseline=True)
+            if password_probe.error is None and password_probe.accepted:
+                attempt.identity_enforced = False
+            elif password_probe.reject == {'result': 2, 'source': 2, 'reason': 1}:
+                attempt.identity_enforced = True
+            else:
+                attempt.identity_enforced = None
+            attempt.credential_verified = attempt.identity_enforced is True
+            password_probe.identity_enforced = attempt.identity_enforced
+            results.append(password_probe)
         if attempt.credential_verified and stop_on_success:
             break
     return results

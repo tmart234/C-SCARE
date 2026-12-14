@@ -26,6 +26,7 @@ a dependency to a tool that installs into clinical-adjacent environments.
 
 import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -51,6 +52,36 @@ WEB_REFUSED = 'refused'
 WEB_TIMEOUT = 'timeout'
 WEB_REJECTED = 'rejected'        # the server answered, and said no
 WEB_NO_OBJECTS = 'no_objects'    # 200/204 with nothing in the body
+DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, newurl):
+        return None
+
+
+class _ResponseLimitError(ValueError):
+    pass
+
+
+def _read_body(response, deadline: float, maximum: Optional[int]) -> bytes:
+    body = bytearray()
+    stream = response.fp if isinstance(response, urllib.error.HTTPError) else response
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('HTTP response deadline exceeded')
+        raw = getattr(getattr(stream, 'fp', None), 'raw', None)
+        peer = getattr(raw, '_sock', None)
+        if peer is not None:
+            peer.settimeout(remaining)
+        amount = 65536 if maximum is None else min(65536, maximum + 1 - len(body))
+        chunk = stream.read1(amount)
+        if not chunk:
+            return bytes(body)
+        body.extend(chunk)
+        if maximum is not None and len(body) > maximum:
+            raise _ResponseLimitError('HTTP response byte limit exceeded')
 
 
 class WebOutcome(NamedTuple):
@@ -58,7 +89,7 @@ class WebOutcome(NamedTuple):
 
     ``status`` is the HTTP status when the server answered, ``None`` when the
     request never got that far. ``reason`` says why not. The split is the same
-    one :class:`c_scare.deliver.CStoreOutcome` makes and for the same reason:
+    one :class:`c_scare.transport.StoreOutcome` makes and for the same reason:
     "the archive refused this" and "I never reached the archive" are different
     results that must not collapse into one value.
     """
@@ -130,7 +161,8 @@ def split_multipart(body: bytes, content_type: str) -> List[bytes]:
 def _request(url: str, *, method: str, data: Optional[bytes] = None,
              headers: Optional[Dict[str, str]] = None,
              timeout: float = 30.0,
-             verify_tls: bool = True) -> WebOutcome:
+             verify_tls: bool = True,
+             max_response_bytes: Optional[int] = DEFAULT_MAX_RESPONSE_BYTES) -> WebOutcome:
     """One HTTP round trip, with failures named rather than raised.
 
     ``verify_tls=False`` exists because clinical DICOMweb endpoints routinely
@@ -138,20 +170,30 @@ def _request(url: str, *, method: str, data: Optional[bytes] = None,
     them would make the tool useless in exactly the environments it is for.
     It is opt-in per call and the caller has to ask for it.
     """
-    request = urllib.request.Request(url, data=data, method=method,
-                                     headers=headers or {})
     context = None
     if url.lower().startswith('https') and not verify_tls:
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     try:
-        with urllib.request.urlopen(request, timeout=timeout,
-                                    context=context) as response:
-            return WebOutcome(response.status, None, response.read())
-    except urllib.error.HTTPError as exc:
-        # The server answered; a 4xx/5xx is a result, not a delivery failure.
-        return WebOutcome(exc.code, WEB_REJECTED, exc.read() or b'')
+        if max_response_bytes is not None and max_response_bytes < 0:
+            raise ValueError('max_response_bytes must be non-negative or None')
+        deadline = time.monotonic() + timeout
+        request = urllib.request.Request(url, data=data, method=method,
+                                         headers=headers or {})
+        opener = urllib.request.build_opener(
+            _NoRedirect(), urllib.request.HTTPSHandler(context=context))
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                return WebOutcome(response.status, None,
+                                  _read_body(response, deadline, max_response_bytes))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                reason = 'redirect_not_followed' if 300 <= exc.code < 400 else WEB_REJECTED
+                return WebOutcome(exc.code, reason,
+                                  _read_body(exc, deadline, max_response_bytes))
+    except _ResponseLimitError:
+        return WebOutcome(None, 'limit:response_bytes')
     except urllib.error.URLError as exc:
         inner = exc.reason
         if isinstance(inner, ConnectionRefusedError):
@@ -169,7 +211,8 @@ def stow_rs(base_url: str, instances: List[bytes], *,
             study_instance_uid: Optional[str] = None,
             timeout: float = 30.0,
             headers: Optional[Dict[str, str]] = None,
-            verify_tls: bool = True) -> WebOutcome:
+            verify_tls: bool = True,
+            max_response_bytes: Optional[int] = DEFAULT_MAX_RESPONSE_BYTES) -> WebOutcome:
     """POST complete Part-10 instances to a STOW-RS endpoint (PS3.18 §10.5).
 
     ``base_url`` is the DICOMweb root, e.g. ``http://host:8042/dicom-web``.
@@ -191,14 +234,16 @@ def stow_rs(base_url: str, instances: List[bytes], *,
     }
     request_headers.update(headers or {})
     return _request(url, method='POST', data=body, headers=request_headers,
-                    timeout=timeout, verify_tls=verify_tls)
+                    timeout=timeout, verify_tls=verify_tls,
+                    max_response_bytes=max_response_bytes)
 
 
 def wado_rs_instance(base_url: str, study_instance_uid: str,
                      series_instance_uid: str, sop_instance_uid: str, *,
                      timeout: float = 30.0,
                      headers: Optional[Dict[str, str]] = None,
-                     verify_tls: bool = True
+                     verify_tls: bool = True,
+                     max_response_bytes: Optional[int] = DEFAULT_MAX_RESPONSE_BYTES
                      ) -> Tuple[Optional[bytes], WebOutcome]:
     """Fetch one instance back as a complete Part-10 file (PS3.18 §10.4).
 
@@ -214,7 +259,8 @@ def wado_rs_instance(base_url: str, study_instance_uid: str,
     }
     request_headers.update(headers or {})
     outcome = _request(url, method='GET', headers=request_headers,
-                       timeout=timeout, verify_tls=verify_tls)
+                       timeout=timeout, verify_tls=verify_tls,
+                       max_response_bytes=max_response_bytes)
     if outcome.status != 200:
         return None, outcome
 

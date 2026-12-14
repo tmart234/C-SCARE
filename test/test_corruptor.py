@@ -11,6 +11,7 @@ bytes are deterministic.
 """
 
 import struct
+from io import BytesIO
 
 import pytest
 
@@ -80,6 +81,40 @@ def test_set_raw_value_replaces_value_bytes():
     assert b'Doe^John' not in out
 
 
+def test_set_value_encodes_numeric_vr_as_binary():
+    ds = _build()
+    ds.add_new(0x00280010, 'US', 1)
+    out = _encode(Corruptor(ds).set_value(0x00280010, 512))
+    offset = out.index(_tag_le(0x0028, 0x0010))
+
+    assert out[offset + 6:offset + 8] == struct.pack('<H', 2)
+    assert out[offset + 8:offset + 10] == struct.pack('<H', 512)
+
+
+def test_set_value_encodes_attribute_tag_halves_in_wire_order():
+    ds = _build()
+    ds.add_new(0x00091001, 'AT', 0x00100020)
+    out = _encode(Corruptor(ds).set_value(0x00091001, 0x00100010))
+    offset = out.index(_tag_le(0x0009, 0x1001))
+
+    assert out[offset + 8:offset + 12] == struct.pack('<HH', 0x0010, 0x0010)
+
+
+def test_to_file_honors_explicit_vr_big_endian():
+    pydicom = pytest.importorskip('pydicom')
+    ds = _build()
+    ds.SOPClassUID = '1.2.840.10008.5.1.4.1.1.7'
+    ds.SOPInstanceUID = '1.2.3.4.5'
+    ds.add_new(0x00280010, 'US', 513)
+
+    encoded = Corruptor(ds).to_file(
+        transfer_syntax='1.2.840.10008.1.2.2')
+    parsed = pydicom.dcmread(BytesIO(encoded))
+
+    assert str(parsed.file_meta.TransferSyntaxUID) == '1.2.840.10008.1.2.2'
+    assert parsed.Rows == 513
+
+
 def test_delete_removes_element():
     c = Corruptor(_build())
     assert _tag_le(0x0010, 0x0020) in _encode(c)
@@ -134,6 +169,42 @@ def test_clear_resets_all_modifications():
     assert _encode(c) != base
     c.clear()
     assert _encode(c) == base
+
+
+@pytest.mark.parametrize('method,value', [
+    ('set_raw_value', b'Changed!'),
+    ('set_raw_tag', b'\x09\x00\x01\x10'),
+    ('set_raw_vr', b'XX'),
+])
+def test_raw_overrides_do_not_mutate_source(method, value):
+    from c_scare.element import Dataset, Element
+    source = Dataset() / Element(0x0010, 0x0010, 'PN', 'Original')
+    baseline = source.encode()
+    corruptor = Corruptor(source)
+    getattr(corruptor, method)(0x00100010, value)
+    assert corruptor.encode() != baseline
+    assert source.encode() == baseline
+    assert corruptor.clear().encode() == baseline
+
+
+@pytest.mark.parametrize('implicit', [True, False])
+@pytest.mark.parametrize('undefined', [True, False])
+def test_sequence_lengths_and_child_encoding_are_coherent(implicit, undefined):
+    from pydicom.filereader import read_dataset
+    dataset = _build()
+    dataset.AnatomicRegionSequence = [_build()]
+    corruptor = Corruptor(dataset).set_undefined_length(0x00082218, undefined)
+    encoded = corruptor.encode(implicit_vr=implicit)
+    parsed = read_dataset(BytesIO(encoded), is_implicit_VR=implicit,
+                          is_little_endian=True)
+    assert parsed.AnatomicRegionSequence[0].PatientName == 'Doe^John'
+    offset = encoded.index(_tag_le(0x0008, 0x2218))
+    length_offset = offset + (4 if implicit else 8)
+    declared = struct.unpack_from('<I', encoded, length_offset)[0]
+    assert (declared == 0xFFFFFFFF) is undefined
+    value_end = length_offset + 4 + declared if not undefined else len(encoded)
+    if not undefined:
+        assert not encoded[:value_end].endswith(bytes.fromhex('feffdde000000000'))
 
 
 def test_set_vr_in_sequence_applies_override():

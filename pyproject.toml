@@ -8,7 +8,7 @@ name = "c-scare"
 version = "0.2.0"
 description = "DICOM Security Testing Framework - black-box DAST and grey-box fuzzing for DICOM implementations"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "GPL-2.0-only" }
 authors = [{ name = "Tyler M" }]
 keywords = ["dicom", "security", "fuzzing", "dast", "medical-devices"]
@@ -19,8 +19,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Test suite + the optional pynetdicom-backed valid-association helper.
-test = ["pytest", "pynetdicom"]
+# Test suite and its pydicom/pynetdicom/NEMA-backed differential oracles.
+test = ["pytest", "pynetdicom>=3.0", "dicom-validator>=0.8.3"]
 
 [project.urls]
 Homepage = "https://github.com/tmart234/C-SCARE"

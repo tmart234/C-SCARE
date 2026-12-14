@@ -262,6 +262,15 @@ class TestCheckExitCode:
     def test_none_returncode(self):
         assert check_exit_code(None) is None
 
+    def test_ordinary_high_exit_is_not_a_signal(self):
+        assert check_exit_code(200) is None
+
+    def test_windows_access_violation(self):
+        f = check_exit_code(0xC0000005)
+        assert f is not None
+        assert f.error_kind == 'EXCEPTION_ACCESS_VIOLATION'
+        assert '0xC0000005' in f.summary
+
 
 class TestProtocolMonitor:
     def setup_method(self):
@@ -274,6 +283,15 @@ class TestProtocolMonitor:
         assert report.detected is True
         assert report.finding_type == 'network:timeout'
 
+    def test_truncated_associate_accept_is_not_reported_as_accepted(self):
+        self.monitor.pre_test(1)
+        self.monitor.set_response(b'\x02\x00\x00\x00\x00\x10')
+
+        report = self.monitor.post_test()
+
+        assert report.detected is True
+        assert report.finding_type == 'protocol:truncated_pdu'
+
     def test_empty_response(self):
         self.monitor.pre_test(1)
         self.monitor.set_response(b'')
@@ -283,11 +301,16 @@ class TestProtocolMonitor:
 
     def test_associate_accept_detected(self):
         self.monitor.pre_test(1)
-        self.monitor.set_response(b'\x02' + b'\x00' * 10)
+        self.monitor.set_response(b'\x02' + b'\x00' * 10,
+                                  finding_on=ProtocolMonitor.FINDING_ON_ASSOCIATE)
         report = self.monitor.post_test()
         assert report.detected is True
         assert report.finding_type == 'protocol:accepted'
-        assert 'bypass' in report.description.lower()
+        assert 'expected to reject' in report.description.lower()
+
+    def test_ordinary_association_acceptance_is_not_a_bypass(self):
+        self.monitor.set_response(b'\x02' + b'\x00' * 10)
+        assert not self.monitor.post_test().detected
 
     def test_associate_reject_normal(self):
         self.monitor.pre_test(1)

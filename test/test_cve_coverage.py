@@ -18,6 +18,11 @@ EXPECTED_CVES = {
     # File / dataset parser (DCMTK + structural)
     'CVE-2023-32135', 'CVE-2024-24793', 'CVE-2024-24794', 'CVE-2022-2121',
     'CVE-2024-47796', 'CVE-2025-14607', 'CVE-2015-8979', 'CVE-2026-10528',
+    # DCMTK 3.6.6 dcmnet / dcmdata / dcmimgle / dcmimage / dcmqrdb
+    'CVE-2021-41689', 'CVE-2024-34508', 'CVE-2024-34509',
+    'CVE-2025-9732', 'CVE-2025-25474', 'CVE-2025-25475', 'CVE-2025-2357',
+    'CVE-2025-14841', 'CVE-2021-41687', 'CVE-2021-41688', 'CVE-2021-41690',
+    'CVE-2026-10194',
     # Polyglot (standard-level: DCMTK, pydicom, dcm4che alike)
     'CVE-2019-11687',
     # pydicom

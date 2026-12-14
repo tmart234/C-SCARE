@@ -23,6 +23,32 @@ from c_scare import (  # noqa: E402
 HOST = "127.0.0.1"
 
 
+def test_responder_bounds_partial_messages_without_limiting_outgoing_payloads():
+    from types import SimpleNamespace
+    from c_scare.scapy_dicom import DICOM, P_DATA_TF, PresentationDataValueItem
+    responder = WorkflowResponder(max_dimse_bytes=3)
+    connection = SimpleNamespace()
+    fragment = DICOM() / P_DATA_TF(pdv_items=[PresentationDataValueItem(
+        context_id=1, is_command=1, is_last=0, data=b'aa')])
+    assert responder._handle_pdata(connection, fragment) is None
+    assert responder._handle_pdata(connection, fragment)[0] == 7
+    assert connection._wf_error == 'limit:dimse_bytes'
+    assert not connection._wf_cmd
+
+
+def test_responder_applies_total_message_deadline():
+    from types import SimpleNamespace
+    from c_scare.scapy_dicom import DICOM, P_DATA_TF, PresentationDataValueItem
+    responder = WorkflowResponder()
+    connection = SimpleNamespace()
+    fragment = DICOM() / P_DATA_TF(pdv_items=[PresentationDataValueItem(
+        context_id=1, is_command=1, is_last=0, data=b'aa')])
+    assert responder._handle_pdata(connection, fragment) is None
+    connection._wf_deadline = 0
+    assert responder._handle_pdata(connection, fragment)[0] == 7
+    assert connection._wf_error == 'limit:message_deadline'
+
+
 @pytest.fixture(autouse=True)
 def _quiet_logging():
     """Silence pynetdicom's association chatter for the duration of one test.
@@ -397,6 +423,50 @@ def test_accept_association_echoes_proposed_roles():
             assert sock.negotiated_roles.get(CT_IMAGE_STORAGE_SOP_CLASS_UID) == (0, 1)
     finally:
         scp.stop()
+
+
+def test_returning_association_accept_enters_associated_state():
+    """The SCP enters Sta6 after emitting AC, not after receiving one."""
+    import socket
+    from c_scare import Connection, ConnectionState, RawSCP
+
+    local, peer = socket.socketpair()
+    try:
+        scp = RawSCP()
+        conn = Connection(local, ('local', 0),
+                          state=ConnectionState.AWAITING_ASSOC_RESPONSE)
+        entered = []
+        scp._state_hooks[ConnectionState.ASSOCIATED].append(
+            lambda current: entered.append(current.state))
+
+        scp._send_response(conn, b'\x02\x00\x00\x00\x00\x00')
+
+        assert conn.state is ConnectionState.ASSOCIATED
+        assert entered == [ConnectionState.ASSOCIATED]
+        assert peer.recv(6) == b'\x02\x00\x00\x00\x00\x00'
+    finally:
+        local.close()
+        peer.close()
+
+
+def test_raw_scp_rejects_oversized_pdu_before_reading_body():
+    import socket
+    import struct
+    from c_scare import Connection, RawSCP
+    from c_scare.dul import DULPDUTooLarge
+
+    local, peer = socket.socketpair()
+    try:
+        scp = RawSCP()
+        scp.PDU_MAX_BODY_LENGTH = 8
+        conn = Connection(local, ('local', 0))
+        peer.sendall(b'\x01\x00' + struct.pack('!I', 9))
+
+        with pytest.raises(DULPDUTooLarge):
+            scp._recv_pdu(conn)
+    finally:
+        local.close()
+        peer.close()
 
 
 def test_reject_association_blocks_scu():

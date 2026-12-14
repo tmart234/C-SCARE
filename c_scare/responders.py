@@ -22,10 +22,11 @@ with sensible defaults (C-ECHO success).
 """
 
 import struct
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .scapy_dicom import (
-    DICOM, A_ASSOCIATE_RQ, A_ASSOCIATE_AC, A_ASSOCIATE_RJ, A_RELEASE_RP,
+    DICOM, A_ASSOCIATE_RQ, A_ASSOCIATE_AC, A_ASSOCIATE_RJ, A_RELEASE_RP, A_ABORT,
     P_DATA_TF, PresentationDataValueItem,
     DICOMVariableItem, DICOMApplicationContext, DICOMUserInformation,
     DICOMMaximumLength, DICOMImplementationClassUID,
@@ -41,7 +42,7 @@ from .scapy_dicom import (
     STATUS_SUCCESS, STATUS_PENDING,
 )
 from .server import RawSCP, ConnectionState
-from scapy.packet import raw
+from scapy.compat import raw
 
 __all__ = [
     "accept_association",
@@ -208,7 +209,8 @@ def accept_association(rq_bytes,
         if isinstance(ver, str):
             ver = ver.encode("ascii", "replace")
         user_sub.append(
-            DICOMVariableItem() / DICOMImplementationVersionName(name=ver))
+            DICOMVariableItem() / DICOMImplementationVersionName(
+                implementation_version_name=ver))
     if user_identity_response is not None:
         resp = user_identity_response
         if isinstance(resp, str):
@@ -385,7 +387,10 @@ class WorkflowResponder:
     def __init__(self, host="0.0.0.0", port=11112, ae_title="C_SCARE",
                  implementation_version_name=None, user_identity_response=None,
                  transfer_syntax=None, known_aets=None, require_identity=None,
-                 role_response=None, echo_roles=False):
+                 role_response=None, echo_roles=False, *,
+                 max_dimse_bytes=64 * 1024 * 1024,
+                 max_receive_bytes=256 * 1024 * 1024,
+                 max_messages=10000, operation_timeout=30.0):
         # ``known_aets`` (W1): {called_ae: {"implementation_version_name":...,
         #   "user_identity_response":...}}. If set, an AET not in the map is
         #   rejected with called-AE-title-not-recognized (1/1/7).
@@ -402,6 +407,10 @@ class WorkflowResponder:
         # overrides per SOP class so a withholding peer can be simulated.
         self.role_response = role_response
         self.echo_roles = echo_roles
+        self.max_dimse_bytes = max_dimse_bytes
+        self.max_receive_bytes = max_receive_bytes
+        self.max_messages = max_messages
+        self.operation_timeout = operation_timeout
         self._dimse_handlers = {}  # type: Dict[int, Callable]
         self._subop_id = 0
         self._wire()
@@ -493,29 +502,50 @@ class WorkflowResponder:
     def _handle_pdata(self, conn, pkt):
         # Per-connection reassembly state stashed on the Connection.
         if not hasattr(conn, "_wf_cmd"):
-            conn._wf_cmd = b""
-            conn._wf_data = b""
+            conn._wf_cmd = bytearray()
+            conn._wf_data = bytearray()
             conn._wf_ctx = None
             conn._wf_cmd_done = False
             conn._wf_data_done = False
             conn._wf_expect = None
+            conn._wf_total_bytes = 0
+            conn._wf_messages = 0
+            conn._wf_deadline = None
+
+        def limited(reason):
+            conn._wf_error = reason
+            conn._wf_cmd.clear()
+            conn._wf_data.clear()
+            return raw(DICOM() / A_ABORT(source=2, reason_diag=6))
 
         if pkt is None or not pkt.haslayer(P_DATA_TF):
             return None
+        if conn._wf_deadline is not None and time.monotonic() >= conn._wf_deadline:
+            return limited('limit:message_deadline')
+        if conn._wf_deadline is None and self.operation_timeout:
+            conn._wf_deadline = time.monotonic() + self.operation_timeout
         for pdv in pkt[P_DATA_TF].pdv_items:
             if conn._wf_ctx is None:
                 conn._wf_ctx = pdv.context_id
+            chunk = bytes(pdv.data)
+            conn._wf_total_bytes += len(chunk)
+            if (self.max_receive_bytes is not None
+                    and conn._wf_total_bytes > self.max_receive_bytes):
+                return limited('limit:connection_bytes')
+            if (self.max_dimse_bytes is not None
+                    and len(conn._wf_cmd) + len(conn._wf_data) + len(chunk) > self.max_dimse_bytes):
+                return limited('limit:dimse_bytes')
             if pdv.is_command:
-                conn._wf_cmd += bytes(pdv.data)
+                conn._wf_cmd.extend(chunk)
                 if pdv.is_last:
                     conn._wf_cmd_done = True
             else:
-                conn._wf_data += bytes(pdv.data)
+                conn._wf_data.extend(chunk)
                 if pdv.is_last:
                     conn._wf_data_done = True
 
         if conn._wf_cmd_done and conn._wf_expect is None:
-            dst = parse_dimse_command_us(conn._wf_cmd, 0x0000, 0x0800)
+            dst = parse_dimse_command_us(bytes(conn._wf_cmd), 0x0000, 0x0800)
             conn._wf_expect = dst is not None and dst != 0x0101
 
         ready = conn._wf_cmd_done and (
@@ -523,16 +553,20 @@ class WorkflowResponder:
         if not ready:
             return None
 
-        cmd = conn._wf_cmd
-        data = conn._wf_data or None
+        conn._wf_messages += 1
+        if self.max_messages is not None and conn._wf_messages > self.max_messages:
+            return limited('limit:connection_messages')
+        cmd = bytes(conn._wf_cmd)
+        data = bytes(conn._wf_data) if conn._wf_data else None
         ctx_id = conn._wf_ctx
         # reset for the next message
-        conn._wf_cmd = b""
-        conn._wf_data = b""
+        conn._wf_cmd = bytearray()
+        conn._wf_data = bytearray()
         conn._wf_ctx = None
         conn._wf_cmd_done = False
         conn._wf_data_done = False
         conn._wf_expect = None
+        conn._wf_deadline = None
 
         return self._dispatch(conn, ctx_id, cmd, data)
 

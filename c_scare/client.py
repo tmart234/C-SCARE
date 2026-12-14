@@ -6,7 +6,7 @@ negotiation, issues DIMSE-C/N operations (C-ECHO/STORE/FIND/GET/MOVE), and
 parses the peer's responses. It is the part that holds *association* state.
 
 Transport (the TCP connection + DICOM PDU framing) is delegated to
-:class:`c_scare.scapy_dicom.DICOMSocket` - the reusable Scapy ``StreamSocket``
+:class:`c_scare.dul.DICOMSocket` - the reusable Scapy ``StreamSocket``
 subclass that lives in the wire-format layer so fuzzers, scanners and the rogue
 SCP can share it. ``DICOMSession`` builds the association/DIMSE state machine on
 top of that socket rather than re-implementing PDU I/O.
@@ -21,22 +21,56 @@ import logging
 import socket
 import struct
 import time
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from scapy.packet import Packet
 
-# The DICOM wire-format layer. DICOMSession consumes a broad slice of it (PDUs,
-# DIMSE classes, UID/status constants, builders, and the DICOMSocket transport),
-# so import it wholesale.
-from .scapy_dicom import *  # noqa: F401,F403
-# Internal dissection helpers that are intentionally not part of
-# scapy_dicom.__all__ but are used by the response parsers below.
 from .scapy_dicom import (
+    A_ABORT,
+    A_ASSOCIATE_AC,
+    A_ASSOCIATE_RJ,
+    A_ASSOCIATE_RQ,
+    A_RELEASE_RP,
+    A_RELEASE_RQ,
+    C_ECHO_RQ,
+    C_FIND_RQ,
+    C_GET_RQ,
+    C_MOVE_RQ,
+    C_STORE_RQ,
+    C_STORE_RSP,
+    DEFAULT_TRANSFER_SYNTAX_UID,
+    DICOM,
+    DICOMApplicationContext,
+    DICOMImplementationClassUID,
+    DICOMImplementationVersionName,
+    DICOMMaximumLength,
+    DICOMPresentationContextAC,
+    DICOMSCPSCURoleSelection,
+    DICOMTransferSyntax,
+    DICOMUserIdentityResponse,
+    DICOMVariableItem,
+    IMPLICIT_VR_LITTLE_ENDIAN_UID,
+    PATIENT_ROOT_QR_FIND_SOP_CLASS_UID,
+    PATIENT_ROOT_QR_GET_SOP_CLASS_UID,
+    PATIENT_ROOT_QR_MOVE_SOP_CLASS_UID,
+    P_DATA_TF,
+    PresentationDataValueItem,
+    STATUS_PENDING,
+    STATUS_PENDING_WARNINGS,
+    STATUS_SUCCESS,
+    VERIFICATION_SOP_CLASS_UID,
+    build_presentation_context_rq,
+    build_user_information,
     decode_uid,
     iter_user_info_subitems,
     iter_variable_items,
+    parse_dimse_command_field,
+    parse_dimse_command_us,
+    parse_dimse_status,
 )
+from .dul import DICOMSocket
 from .carrier import Carrier
+from .transport import RetrieveOutcome
 
 log = logging.getLogger("scapy.contrib.dicom")
 
@@ -54,11 +88,11 @@ def classify_reject(reject):
         return None
     source = reject.get("source")
     reason = reject.get("reason")
-    table = {
-        1: A_ASSOCIATE_RJ.REASON_USER,
-        2: A_ASSOCIATE_RJ.REASON_ACSE,
-        3: A_ASSOCIATE_RJ.REASON_PRESENTATION,
-    }.get(source, {})
+    table = getattr(A_ASSOCIATE_RJ, "REASON_CODES", {
+        1: getattr(A_ASSOCIATE_RJ, "REASON_USER", {}),
+        2: getattr(A_ASSOCIATE_RJ, "REASON_ACSE", {}),
+        3: getattr(A_ASSOCIATE_RJ, "REASON_PRESENTATION", {}),
+    }).get(source, {})
     return table.get(reason, "source%s-reason%s" % (source, reason))
 
 
@@ -74,12 +108,16 @@ def reject_is_called_aet_unrecognized(reject):
 class DICOMSession:
     """Stateful DICOM SCU: association negotiation + DIMSE operations.
 
-    Transport is delegated to :class:`~c_scare.scapy_dicom.DICOMSocket`; this
+    Transport is delegated to :class:`~c_scare.dul.DICOMSocket`; this
     class only adds the association / DIMSE state machine on top.
     """
 
-    def __init__(self, dst_ip, dst_port, dst_ae, src_ae="SCAPY_SCU", read_timeout=10):
-        # type: (str, int, str, str, int) -> None
+    def __init__(self, dst_ip: str, dst_port: int, dst_ae: str,
+                 src_ae: str = "SCAPY_SCU", read_timeout: float = 10, *,
+                 max_dimse_bytes: Optional[int] = 64 * 1024 * 1024,
+                 max_receive_bytes: Optional[int] = 256 * 1024 * 1024,
+                 max_messages: Optional[int] = 10000,
+                 operation_timeout: Optional[float] = None):
         self.dst_ip = dst_ip
         self.dst_port = dst_port
         self.dst_ae = dst_ae
@@ -89,6 +127,17 @@ class DICOMSession:
         self.assoc_established = False
         self.accepted_contexts = {}  # type: Dict[int, Tuple[str, str]]
         self.read_timeout = read_timeout
+        self.max_dimse_bytes = max_dimse_bytes
+        self.max_receive_bytes = max_receive_bytes
+        self.max_messages = max_messages
+        self.operation_timeout = read_timeout if operation_timeout is None else operation_timeout
+        self._operation_deadline = None
+        self._message_deadline = None
+        self._received_bytes = 0
+        self._received_messages = 0
+        self.dataset_bytes_sent = 0
+        self.last_partial_command = b''
+        self.last_partial_data = b''
         self._current_message_id_counter = int(time.time()) % 50000
         self._proposed_max_pdu = 16384
         self.max_pdu_length = 16384
@@ -143,7 +192,13 @@ class DICOMSession:
     def recv(self):
         # type: () -> Optional[Packet]
         try:
-            return self.stream.recv()
+            deadlines = [value for value in (
+                self._operation_deadline, self._message_deadline) if value is not None]
+            timeout = min(deadlines) - time.monotonic() if deadlines else self.read_timeout
+            if timeout <= 0:
+                self.last_error = 'limit:operation_deadline'
+                return None
+            return self.stream.recv(timeout=timeout)
         except socket.timeout:
             return None
         except (socket.error, OSError) as e:
@@ -190,6 +245,10 @@ class DICOMSession:
             }
 
         self._proposed_context_map = {}
+        self.accepted_contexts.clear()
+        self.assoc_established = False
+        self._operation_deadline = None
+        self._message_deadline = None
         self.peer_info = {}
         self.user_identity_response = None
         self.last_reject = None
@@ -273,10 +332,13 @@ class DICOMSession:
                 self.peer_info["implementation_class_uid"] = decode_uid(
                     sub[DICOMImplementationClassUID].uid).strip()
             for sub in iter_user_info_subitems(ac, 0x55, DICOMImplementationVersionName):
-                # NB: the field is named "name", which collides with scapy's
-                # Packet.name; read it via getfieldval.
+                ver_pkt = sub[DICOMImplementationVersionName]
+                ver_raw = getattr(ver_pkt, "implementation_version_name", None)
+                if ver_raw is None:
+                    ver_raw = getattr(ver_pkt, "version_name", b"")
                 self.peer_info["implementation_version_name"] = decode_uid(
-                    sub[DICOMImplementationVersionName].getfieldval("name")).strip()
+                    ver_raw
+                ).strip()
         except (KeyError, IndexError, AttributeError):
             pass
 
@@ -314,7 +376,11 @@ class DICOMSession:
             ac = response[A_ASSOCIATE_AC]
             for sub in iter_user_info_subitems(ac, 0x51, DICOMMaximumLength):
                 server_max = sub[DICOMMaximumLength].max_pdu_length
-                self.max_pdu_length = min(self._proposed_max_pdu, server_max)
+                self.max_pdu_length = (
+                    self._proposed_max_pdu
+                    if server_max == 0
+                    else min(self._proposed_max_pdu, server_max)
+                )
                 return
         except (KeyError, IndexError, AttributeError):
             pass
@@ -371,22 +437,12 @@ class DICOMSession:
         msg_id = self._get_next_message_id()
         dimse_rq = bytes(C_ECHO_RQ(message_id=msg_id))
 
-        pdv_rq = PresentationDataValueItem(
-            context_id=echo_ctx_id,
-            data=dimse_rq,
-            is_command=1,
-            is_last=1,
-        )
-        pdata_rq = DICOM() / P_DATA_TF(pdv_items=[pdv_rq])
-
-        response = self.sr1(pdata_rq)
-
-        if response and response.haslayer(P_DATA_TF):
-            pdv_items = response[P_DATA_TF].pdv_items
-            if pdv_items:
-                pdv_rsp = pdv_items[0]
-                return parse_dimse_status(pdv_rsp.data)
-        return None
+        self._send_command_and_data(echo_ctx_id, dimse_rq)
+        context_id, command, _data = self._recv_dimse()
+        if command is None or not self._response_matches(
+            context_id, command, echo_ctx_id, msg_id, 0x8030):
+            return None
+        return parse_dimse_status(command)
 
     def c_store(self, dataset_bytes, sop_class_uid, sop_instance_uid, transfer_syntax_uid):
         # type: (bytes, str, str, str) -> Optional[int]
@@ -416,14 +472,11 @@ class DICOMSession:
 
         self._send_command_and_data(store_ctx_id, dimse_rq, dataset_bytes)
 
-        response = self.recv()
-
-        if response and response.haslayer(P_DATA_TF):
-            pdv_items = response[P_DATA_TF].pdv_items
-            if pdv_items:
-                pdv_rsp = pdv_items[0]
-                return parse_dimse_status(pdv_rsp.data)
-        return None
+        response_context, command_bytes, _dataset_bytes = self._recv_dimse()
+        if command_bytes is None or not self._response_matches(
+            response_context, command_bytes, store_ctx_id, msg_id, 0x8001):
+            return None
+        return parse_dimse_status(command_bytes)
 
     # ------------------------------------------------------------------
     # Query / retrieve flows (C-FIND / C-MOVE / C-GET).
@@ -497,6 +550,18 @@ class DICOMSession:
     def _send_command_and_data(self, ctx_id, command_bytes, dataset_bytes=None):
         # type: (int, bytes, Optional[bytes]) -> None
         """Send a DIMSE command PDV followed by its (chunked) data PDVs."""
+        self.last_error = None
+        self.dataset_bytes_sent = 0
+        self._received_bytes = 0
+        self._received_messages = 0
+        self._message_deadline = None
+        self._operation_deadline = (
+            time.monotonic() + self.operation_timeout if self.operation_timeout else None)
+        max_pdv_data = self.max_pdu_length - 12
+        if dataset_bytes and max_pdv_data <= 0:
+            raise ValueError(
+                "negotiated Maximum Length leaves no room for DIMSE data")
+
         cmd_pdv = PresentationDataValueItem(
             context_id=ctx_id, data=command_bytes, is_command=1, is_last=1,
         )
@@ -505,7 +570,6 @@ class DICOMSession:
         if not dataset_bytes:
             return
 
-        max_pdv_data = self.max_pdu_length - 12
         offset = 0
         total = len(dataset_bytes)
         while offset < total:
@@ -516,6 +580,18 @@ class DICOMSession:
             )
             self.send(DICOM() / P_DATA_TF(pdv_items=[data_pdv]))
             offset += len(chunk)
+            self.dataset_bytes_sent = offset
+
+    def _response_matches(self, context_id, command, expected_context,
+                          message_id, command_field):
+        if command is None:
+            return False
+        if (context_id != expected_context
+                or parse_dimse_command_field(command) != command_field
+                or parse_dimse_command_us(command, 0x0000, 0x0120) != message_id):
+            self.last_error = 'protocol:uncorrelated_response'
+            return False
+        return True
 
     def _recv_dimse(self):
         # type: () -> Tuple[Optional[int], Optional[bytes], Optional[bytes]]
@@ -524,42 +600,78 @@ class DICOMSession:
         Returns ``(context_id, command_bytes, dataset_bytes)``. ``dataset_bytes``
         is ``None`` when the command's Data Set Type is 0x0101 (no dataset).
         Returns ``(None, None, None)`` on timeout/abort/release."""
-        cmd = b""
-        data = b""
+        cmd = bytearray()
+        data = bytearray()
         ctx_id = None
         cmd_done = False
         data_done = False
         expect_data = None  # type: Optional[bool]
+        self._message_deadline = time.monotonic() + self.read_timeout
+
+        def failed(reason):
+            self.last_error = reason
+            self.last_partial_command = bytes(cmd[:4096])
+            self.last_partial_data = bytes(data[:4096])
+            self._message_deadline = None
+            return None, None, None
 
         while True:
+            if (self._operation_deadline is not None
+                    and time.monotonic() >= self._operation_deadline):
+                return failed('limit:operation_deadline')
+            if time.monotonic() >= self._message_deadline:
+                return failed('limit:message_deadline')
             pdu = self.recv()
             if pdu is None:
-                return (ctx_id, cmd or None, data or None)
+                return failed(self.last_error or 'protocol:incomplete_dimse')
             if pdu.haslayer(A_ABORT) or pdu.haslayer(A_RELEASE_RQ) or pdu.haslayer(A_RELEASE_RP):
-                return (ctx_id, cmd or None, data or None)
+                return failed('protocol:peer_terminated_dimse')
             if not pdu.haslayer(P_DATA_TF):
-                continue
+                return failed('protocol:unexpected_dimse_pdu')
 
             for pdv in pdu[P_DATA_TF].pdv_items:
                 if ctx_id is None:
                     ctx_id = pdv.context_id
+                if pdv.context_id != ctx_id:
+                    return failed('protocol:interleaved_contexts')
+                chunk = bytes(pdv.data)
+                if pdv.length is not None and pdv.length != len(chunk) + 2:
+                    return failed('protocol:truncated_pdv')
+                self._received_bytes += len(chunk)
+                if (self.max_receive_bytes is not None
+                        and self._received_bytes > self.max_receive_bytes):
+                    return failed('limit:operation_bytes')
+                if (self.max_dimse_bytes is not None
+                        and len(cmd) + len(data) + len(chunk) > self.max_dimse_bytes):
+                    return failed('limit:dimse_bytes')
                 if pdv.is_command:
-                    cmd += bytes(pdv.data)
+                    if cmd_done or data:
+                        return failed('protocol:command_order')
+                    cmd.extend(chunk)
                     if pdv.is_last:
                         cmd_done = True
                 else:
-                    data += bytes(pdv.data)
+                    if not cmd_done or data_done:
+                        return failed('protocol:data_order')
+                    data.extend(chunk)
                     if pdv.is_last:
                         data_done = True
 
             if cmd_done and expect_data is None:
-                dst = parse_dimse_command_us(cmd, 0x0000, 0x0800)
-                expect_data = dst is not None and dst != 0x0101
+                if (len(cmd) < 12 or cmd[:8] != struct.pack('<HHI', 0, 0, 4)
+                        or struct.unpack_from('<I', cmd, 8)[0] != len(cmd) - 12):
+                    return failed('protocol:invalid_command_length')
+                dst = parse_dimse_command_us(bytes(cmd), 0x0000, 0x0800)
+                if dst is None:
+                    return failed('protocol:missing_dataset_type')
+                expect_data = dst != 0x0101
 
-            if cmd_done and expect_data is False:
-                return (ctx_id, cmd or None, None)
-            if cmd_done and expect_data and data_done:
-                return (ctx_id, cmd or None, data or None)
+            if cmd_done and (not expect_data or data_done):
+                self._received_messages += 1
+                if self.max_messages is not None and self._received_messages > self.max_messages:
+                    return failed('limit:operation_messages')
+                self._message_deadline = None
+                return ctx_id, bytes(cmd), bytes(data) if expect_data else None
 
     def c_find(self, query_ds, sop_class_uid=PATIENT_ROOT_QR_FIND_SOP_CLASS_UID,
                priority=0x0002):
@@ -593,7 +705,7 @@ class DICOMSession:
         results = []  # type: List[Tuple[Optional[int], Any]]
         while True:
             _cid, rcmd, rdata = self._recv_dimse()
-            if rcmd is None:
+            if rcmd is None or not self._response_matches(_cid, rcmd, ctx_id, msg_id, 0x8020):
                 break
             status = parse_dimse_status(rcmd)
             if status in (STATUS_PENDING, STATUS_PENDING_WARNINGS):
@@ -638,7 +750,7 @@ class DICOMSession:
         final_status = None
         while True:
             _cid, rcmd, _rdata = self._recv_dimse()
-            if rcmd is None:
+            if rcmd is None or not self._response_matches(_cid, rcmd, ctx_id, msg_id, 0x8021):
                 break
             status = parse_dimse_status(rcmd)
             counts = {
@@ -747,6 +859,8 @@ class DICOMSession:
                 self._send_cstore_rsp(cid, rcmd)
                 continue
             # C-GET-RSP
+            if not self._response_matches(cid, rcmd, ctx_id, msg_id, 0x8010):
+                break
             status = parse_dimse_status(rcmd)
             if status not in (STATUS_PENDING, STATUS_PENDING_WARNINGS):
                 final_status = status
@@ -785,6 +899,8 @@ class DICOMSession:
         if not self.assoc_established:
             return True
 
+        self._operation_deadline = None
+        self._message_deadline = None
         release_rq = DICOM() / A_RELEASE_RQ()
         self.send(release_rq)
         response = self.recv()
@@ -804,6 +920,8 @@ class DICOMSession:
         self.sock = None
         self.stream = None
         self.assoc_established = False
+        self._operation_deadline = None
+        self._message_deadline = None
 
 
 # ---------------------------------------------------------------------------
@@ -852,18 +970,6 @@ def associate_failure_reason(session) -> str:
     return ASSOC_REJECTED
 
 
-class RetrieveOutcome(NamedTuple):
-    """What came back when an instance was fetched from the archive.
-
-    ``data`` is the retrieved object re-serialised as Part-10 bytes, or
-    ``None``. ``reason`` says why not. As with :class:`CStoreOutcome`, the two
-    are separate because "the archive returned nothing" and "the retrieve
-    never ran" are different results.
-    """
-    data: Optional[bytes]
-    reason: Optional[str]
-
-
 def render_retrieved(dataset_bytes, transfer_syntax, sop_class_uid=None,
                      sop_instance_uid=None):
     # type: (bytes, Optional[str], Optional[str], Optional[str]) -> bytes
@@ -894,10 +1000,12 @@ def render_retrieved(dataset_bytes, transfer_syntax, sop_class_uid=None,
 def retrieve_instance(target: Tuple[str, int],
                       sop_class_uid: str,
                       sop_instance_uid: str,
-                      transfer_syntax: str = None,
+                      transfer_syntax: Optional[str] = None,
                       timeout: float = 10.0,
                       called_ae: str = 'TARGET',
-                      calling_ae: str = 'ATTACKER') -> RetrieveOutcome:
+                      calling_ae: str = 'ATTACKER', *,
+                      study_instance_uid: Optional[str] = None,
+                      series_instance_uid: Optional[str] = None) -> RetrieveOutcome:
     """Fetch one stored instance back with C-GET, on a single association.
 
     C-GET rather than C-MOVE because it needs no inbound listener and no AE
@@ -927,21 +1035,25 @@ def retrieve_instance(target: Tuple[str, int],
     except ImportError as exc:
         return RetrieveOutcome(None, f'{ASSOC_UNAVAILABLE}:{exc.name or "scapy"}')
 
+    if not study_instance_uid or not series_instance_uid:
+        return RetrieveOutcome(None, 'no_study_series_uid')
     ts = transfer_syntax or DEFAULT_TRANSFER_SYNTAX_UID
     try:
-        with DICOMSession(target[0], target[1], called_ae, calling_ae) as sock:
+        with DICOMSession(
+            target[0], target[1], called_ae, calling_ae,
+            read_timeout=timeout) as sock:
             contexts = {
-                STUDY_ROOT_QR_GET_SOP_CLASS_UID: [ts],
+                STUDY_ROOT_QR_GET_SOP_CLASS_UID: [DEFAULT_TRANSFER_SYNTAX_UID],
                 sop_class_uid: [ts],
             }
             if not sock.associate(contexts,
-                                  roles={sop_class_uid: (1, 1)}):
+                                  roles={sop_class_uid: (0, 1)}):
                 return RetrieveOutcome(None, associate_failure_reason(sock))
 
             query = pydicom.Dataset()
             query.QueryRetrieveLevel = 'IMAGE'
-            query.StudyInstanceUID = ''
-            query.SeriesInstanceUID = ''
+            query.StudyInstanceUID = study_instance_uid
+            query.SeriesInstanceUID = series_instance_uid
             query.SOPInstanceUID = sop_instance_uid
             result = sock.c_get(
                 query, sop_class_uid=STUDY_ROOT_QR_GET_SOP_CLASS_UID)
@@ -951,10 +1063,14 @@ def retrieve_instance(target: Tuple[str, int],
                 return RetrieveOutcome(
                     None, f'no_objects:status={result.get("status")}')
 
-            raw, store_ts = raw_objects[0]
-            return RetrieveOutcome(
-                render_retrieved(raw, store_ts or ts, sop_class_uid,
-                                 sop_instance_uid), None)
+            for raw, store_ts in raw_objects:
+                returned = Carrier.from_dataset(raw, store_ts or ts)
+                if (returned.sop_instance_uid == sop_instance_uid
+                        and returned.sop_class_uid == sop_class_uid):
+                    return RetrieveOutcome(
+                        render_retrieved(raw, store_ts or ts, sop_class_uid,
+                                         sop_instance_uid), None)
+            return RetrieveOutcome(None, 'no_matching_instance')
     except ConnectionRefusedError:
         return RetrieveOutcome(None, ASSOC_REFUSED)
     except ConnectionResetError:

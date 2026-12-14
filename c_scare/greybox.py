@@ -55,12 +55,14 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 from typing import List, Optional
 
-from .attacks import AttackResult
+from .results import AttackResult, AttackVerdict
 from .monitor import (
     MonitorReport, SanitizerFinding,
     parse_sanitizer_output, check_exit_code,
@@ -124,9 +126,11 @@ def run(target: str, repo: Optional[str] = None) -> int:
     repo = repo or repo_root()
     script = os.path.join(repo, 'scripts', TARGETS[target])
     if not os.path.isfile(script):
-        raise FileNotFoundError(f"fuzz harness not found: {script}")
+        raise FileNotFoundError(
+            f'fuzz harness not found: {script}; grey-box harnesses require '
+            'an editable C-SCARE source checkout (pip install -e .)')
     env = os.environ.copy()
-    env.setdefault('CSCARE_PROFILE', target)
+    env['CSCARE_PROFILE'] = target
     return subprocess.call(['bash', script], env=env)
 
 
@@ -333,27 +337,113 @@ def _parse_afl_setup(path: str):
     return (native or None), worker
 
 
-def _replay(cmd: List[str], crash_path: str, timeout: float):
+def _replay(cmd: List[str], crash_path: str, timeout: float, *,
+            input_mode: str = 'file', preload: Optional[str] = None):
     """Run ``cmd`` with ``@@`` replaced by ``crash_path``.
 
     Returns ``(returncode, combined_output)``; returncode is ``None`` on
     timeout. Mirrors AFL's ``@@`` input-placeholder convention; if no ``@@``
     is present the crash path is appended as the final argument.
     """
+    if input_mode not in ('file', 'stdin-desock'):
+        return None, f'replay failed: unsupported input mode {input_mode!r}'
+    if input_mode == 'stdin-desock':
+        if sys.platform != 'linux':
+            return None, 'replay failed: stdin-desock requires Linux LD_PRELOAD support'
+        if not preload or not os.path.isfile(preload):
+            return None, 'replay failed: stdin-desock requires an existing preload library'
+        if '@@' in cmd:
+            return None, 'replay failed: stdin-desock input must not be passed as a file argument'
     argv = [crash_path if tok == '@@' else tok for tok in cmd]
-    if '@@' not in cmd:
+    if '@@' not in cmd and input_mode == 'file':
         argv.append(crash_path)
     try:
+        env = _triage_env()
+        data = None
+        if input_mode == 'stdin-desock':
+            env['LD_PRELOAD'] = os.path.abspath(preload)
+            with open(crash_path, 'rb') as handle:
+                data = handle.read()
         proc = subprocess.run(argv, capture_output=True, timeout=timeout,
-                              env=_triage_env())
+                              env=env, input=data)
         output = (proc.stdout or b'') + (proc.stderr or b'')
         return proc.returncode, output.decode('utf-8', errors='replace')
     except subprocess.TimeoutExpired as e:
         output = (e.stdout or b'') + (e.stderr or b'')
         decoded = output.decode('utf-8', errors='replace')
         return None, f'c-scare replay timeout after {timeout:g}s\n{decoded}'
-    except FileNotFoundError as e:
+    except OSError as e:
         return None, f'replay failed: {e}'
+
+
+def network_messages(payload: bytes, *, replayable: bool = False) -> List[bytes]:
+    """Decode AFLNet framing or split a raw PDU stream without repairing bytes."""
+    messages = []
+    offset = 0
+    while offset < len(payload):
+        if replayable:
+            if offset + 4 > len(payload):
+                raise ValueError('truncated AFLNet message length')
+            length = struct.unpack_from('=I', payload, offset)[0]
+            offset += 4
+            end = offset + length
+            if end > len(payload):
+                raise ValueError('truncated AFLNet message body')
+        elif offset + 6 <= len(payload):
+            length = struct.unpack_from('!I', payload, offset + 2)[0]
+            end = min(len(payload), offset + 6 + length)
+        else:
+            end = len(payload)
+        messages.append(payload[offset:end])
+        offset = end
+    return messages
+
+
+def replay_stream(path: str, host: str, port: int, *, timeout: float = 5.0,
+                  replayable: bool = False) -> List[Optional[bytes]]:
+    """Replay unchanged message bytes to an explicitly selected endpoint."""
+    from .deliver import send_sequence
+    from .runner import _sequence_expectations
+    with open(path, 'rb') as handle:
+        messages = network_messages(handle.read(), replayable=replayable)
+    return send_sequence((host, port), messages, timeout=timeout,
+                         expect_response=_sequence_expectations(messages))
+
+
+def _network_inputs(directory: str, include_queue: bool, include_hangs: bool) -> List[str]:
+    selected = {}
+    buckets = {'crashes'}
+    if include_queue:
+        buckets.add('queue')
+    if include_hangs:
+        buckets.add('hangs')
+    for root, _dirs, files in os.walk(directory):
+        bucket = os.path.basename(root)
+        replayable = bucket.startswith('replayable-')
+        plain = bucket.removeprefix('replayable-')
+        if plain not in buckets:
+            continue
+        for name in sorted(files):
+            if name == 'README.txt':
+                continue
+            key = (os.path.dirname(root), plain, name)
+            if key not in selected or replayable:
+                selected[key] = os.path.join(root, name)
+    return list(selected.values())
+
+
+_REPLAY_ERROR_PREFIXES = (
+    'replay failed:',
+    'server readiness failed:',
+    'aflnet-replay not found',
+    'instrumented server not executable:',
+    'profile load failed',
+    'config setup failed:',
+)
+
+
+def _is_replay_error(output: str) -> bool:
+    return output.startswith(_REPLAY_ERROR_PREFIXES)
 
 
 def _free_port() -> int:
@@ -374,7 +464,8 @@ def _wait_port(host: str, port: int, deadline: float) -> bool:
     return False
 
 
-def _render_config(repo: str, profile):
+def _render_config(repo: str, profile, port: Optional[int] = None,
+                   base: Optional[str] = None):
     """Render a target's config from its template into a throwaway tree.
 
     Returns ``(config_path, base_dir)``; remove ``base_dir`` to clean up.
@@ -384,21 +475,41 @@ def _render_config(repo: str, profile):
     (``@CALLING_AE@`` / ``@CALLED_AE@``), so the rendered config and the seeds
     agree on who may associate.
     """
-    template = profile.config_template or os.path.join(
-        repo, 'fuzz', 'configs', 'dcmqrscp.cfg.template')
+    template = profile.config_template
+    if not template:
+        raise ValueError(f'profile {profile.name!r} has no config.template')
     with open(template, 'r') as fh:
         body = fh.read()
-    base = tempfile.mkdtemp(prefix='cscare-triage-qr-')
+    base = base or tempfile.mkdtemp(prefix='cscare-triage-config-')
     os.makedirs(os.path.join(base, 'fuzz', 'storage', 'dcmqrscp'),
                 exist_ok=True)
-    cfg = os.path.join(base, 'dcmqrscp.cfg')
+    for directory in ('logs', 'dicom', 'tmp'):
+        os.makedirs(os.path.join(base, directory), exist_ok=True)
+    output_name = os.path.basename(
+        profile.config_runtime or profile.config_template)
+    cfg = os.path.join(base, output_name)
     body = body.replace('@REPO_ROOT@', base)
     if profile.calling_ae is not None:
         body = body.replace('@CALLING_AE@', profile.calling_ae)
     if profile.called_ae is not None:
         body = body.replace('@CALLED_AE@', profile.called_ae)
+    from .profiles import subst
+    body = subst(
+        body, repo=repo, port=port, workdir=base,
+        storage=profile.storage_dir,
+        calling_ae=profile.calling_ae, called_ae=profile.called_ae)
     with open(cfg, 'w') as fh:
         fh.write(body)
+
+    for entry in profile.triage_support_files:
+        with open(entry['template'], 'r') as fh:
+            support_body = subst(
+                fh.read(), repo=repo, port=port, workdir=base,
+                storage=profile.storage_dir,
+                calling_ae=profile.calling_ae,
+                called_ae=profile.called_ae)
+        with open(os.path.join(base, entry['output']), 'w') as fh:
+            fh.write(support_body)
     return cfg, base
 
 
@@ -428,6 +539,9 @@ def _replay_net(server_binary: str, net_target: str, crash_path: str,
     wait, and shutdown signal all come from the target profile.
     """
     from .profiles import load_profile
+    server_binary = os.path.abspath(server_binary)
+    crash_path = os.path.abspath(crash_path)
+    repo = os.path.abspath(repo)
     replay_bin = os.path.join(repo, 'fuzz', 'aflnet', 'aflnet-replay')
     if not os.access(replay_bin, os.X_OK):
         return None, (f'aflnet-replay not found at {replay_bin} — '
@@ -456,26 +570,54 @@ def _replay_net(server_binary: str, net_target: str, crash_path: str,
     config_path = None
     if any('{{CONFIG}}' in tok for tok in profile.triage_server_argv):
         try:
-            config_path, qr_base = _render_config(repo, profile)
-        except OSError as e:
+            config_path, config_base = _render_config(
+                repo, profile, port=port, base=workdir)
+            if config_base != workdir:
+                qr_base = config_base
+        except (OSError, ValueError) as e:
             shutil.rmtree(workdir, ignore_errors=True)
             return None, f'config setup failed: {e}'
     argv = _net_server_argv(profile, server_binary, port, workdir, config_path)
 
     proc = None
     try:
+        replay_path = os.path.join(workdir, 'input.replay')
+        with open(crash_path, 'rb') as handle:
+            messages = network_messages(
+                handle.read(), replayable=os.path.basename(os.path.dirname(crash_path)).startswith('replayable-'))
+        with open(replay_path, 'wb') as handle:
+            for message in messages:
+                handle.write(struct.pack('=I', len(message)))
+                handle.write(message)
         proc = subprocess.Popen(argv, cwd=workdir, env=env,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
         # Wait for the listener; if it never comes up the server likely
         # exited early — its captured output below explains why.
-        _wait_port('127.0.0.1', port, time.time() + profile.port_wait_s)
+        ready = _wait_port(
+            '127.0.0.1', port, time.time() + profile.port_wait_s)
+        if not ready:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                output, _ = proc.communicate(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                output, _ = proc.communicate()
+            decoded = (output or b'').decode('utf-8', errors='replace')
+            return None, (
+                f'server readiness failed: {net_target} did not listen on '
+                f'127.0.0.1:{port} within {profile.port_wait_s:g}s\n{decoded}')
+        replay_error = ''
         try:
-            subprocess.run(
-                [replay_bin, crash_path, 'DICOM', str(port), '127.0.0.1'],
+            replay = subprocess.run(
+                [replay_bin, replay_path, 'DICOM', str(port)],
                 capture_output=True, timeout=timeout)
+            if replay.returncode != 0:
+                detail = (replay.stderr or b'').decode('utf-8', errors='replace')
+                replay_error = f'replay failed: aflnet-replay exit {replay.returncode}: {detail}\n'
         except subprocess.TimeoutExpired:
-            pass
+            replay_error = f'c-scare replay timeout after {timeout:g}s\n'
         # Let the server fault / flush its sanitizer report.
         time.sleep(0.3)
         crashed = proc.poll() is not None
@@ -493,8 +635,8 @@ def _replay_net(server_binary: str, net_target: str, crash_path: str,
         # A fault during the replay is the verdict; a shutdown we initiated
         # is not — only surface an exit status when the server faulted on
         # its own, so an ignored SIGINT / our SIGKILL is never a "finding".
-        return (proc.returncode if crashed else None), decoded
-    except FileNotFoundError as e:
+        return (proc.returncode if crashed else None), replay_error + decoded
+    except (OSError, ValueError) as e:
         return None, f'replay failed: {e}'
     finally:
         if proc is not None and proc.poll() is None:
@@ -510,7 +652,8 @@ def triage(crashes: List[str],
            cmds: Optional[List[List[str]]] = None,
            net_target: Optional[str] = None,
            timeout: float = 10.0,
-           repo: Optional[str] = None) -> List[AttackResult]:
+           repo: Optional[str] = None, *, input_mode: str = 'file',
+           preload: Optional[str] = None) -> List[AttackResult]:
     """Triage AFL/AFLNet fuzz inputs into ``AttackResult`` findings.
 
     Accepts crash *and* queue inputs (see ``list_crashes`` / ``list_queue``).
@@ -548,12 +691,15 @@ def triage(crashes: List[str],
         try:
             with open(crash_path, 'rb') as fh:
                 payload = fh.read()
-        except OSError:
+        except OSError as exc:
             payload = b''
+            input_error = str(exc)
+        else:
+            input_error = None
 
         if f'{os.sep}queue{os.sep}' in crash_path:
             kind = 'queue'
-        elif f'{os.sep}hangs{os.sep}' in crash_path:
+        elif os.path.basename(os.path.dirname(crash_path)) in ('hangs', 'replayable-hangs'):
             kind = 'hang'
         else:
             kind = 'crash'
@@ -566,30 +712,45 @@ def triage(crashes: List[str],
             metadata={'crash_path': crash_path, 'kind': kind,
                       'size': len(payload)},
         )
+        if input_error:
+            result.verdict = AttackVerdict.TOOL_ERROR
+            result.monitor_reports.append(MonitorReport(False, 'triage:replay_error', input_error))
+            results.append(result)
+            continue
 
         if workers:
             exit_codes: List[Optional[int]] = []
             detected = False
+            replay_error = False
+            incomplete = False
+            result.metadata['replay_commands'] = workers
             for worker in workers:
                 if net_target:
                     returncode, output = _replay_net(
                         worker[0], net_target, crash_path, timeout, repo)
                 else:
-                    returncode, output = _replay(worker, crash_path, timeout)
+                    returncode, output = _replay(worker, crash_path, timeout,
+                                                 input_mode=input_mode, preload=preload)
                 exit_codes.append(returncode)
+                if _is_replay_error(output):
+                    replay_error = True
+                    result.monitor_reports.append(MonitorReport(
+                        detected=False,
+                        finding_type='triage:replay_error',
+                        description=output.splitlines()[0],
+                        evidence=output,
+                    ))
                 findings: List[SanitizerFinding] = \
                     parse_sanitizer_output(output)
                 exit_finding = check_exit_code(returncode)
                 if exit_finding:
                     findings.append(exit_finding)
-                if (kind == 'hang' and returncode is None and
-                        output.startswith('c-scare replay timeout')):
-                    findings.append(SanitizerFinding(
-                        sanitizer='timeout',
-                        error_kind='replay',
-                        summary=f'Replay exceeded {timeout:g}s timeout',
-                        stack_trace=output,
-                    ))
+                if returncode is None and output.startswith('c-scare replay timeout'):
+                    incomplete = True
+                    result.monitor_reports.append(MonitorReport(
+                        kind == 'hang', 'timeout:replay',
+                        f'Replay exceeded {timeout:g}s timeout', output))
+                    detected = detected or kind == 'hang'
                 for finding in findings:
                     detected = True
                     result.monitor_reports.append(MonitorReport(
@@ -598,7 +759,14 @@ def triage(crashes: List[str],
                         description=finding.summary,
                         evidence=finding.stack_trace or None,
                     ))
-            result.success = True if detected else (None if kind == 'hang' else detected)
+            if detected:
+                result.verdict = AttackVerdict.FINDING
+            elif replay_error:
+                result.verdict = AttackVerdict.TOOL_ERROR
+            elif incomplete:
+                result.verdict = AttackVerdict.INCONCLUSIVE
+            else:
+                result.verdict = AttackVerdict.CLEAN
             result.metadata['exit_code'] = (
                 exit_codes[0] if len(exit_codes) == 1 else exit_codes)
 
@@ -614,7 +782,8 @@ def triage_to_sarif(crashes_or_dir,
                      timeout: float = 10.0,
                      include_queue: bool = False,
                      include_hangs: bool = False,
-                     repo: Optional[str] = None) -> List[AttackResult]:
+                     repo: Optional[str] = None, *, input_mode: str = 'file',
+                     preload: Optional[str] = None) -> List[AttackResult]:
     """Triage crashes and optionally write a SARIF v2.1.0 report.
 
     ``crashes_or_dir`` may be an AFL/AFLNet output directory (str) or an
@@ -629,16 +798,19 @@ def triage_to_sarif(crashes_or_dir,
     dcm2pnm / dcmdump).
     """
     if isinstance(crashes_or_dir, str):
-        crashes = list_crashes(crashes_or_dir)
-        if include_queue:
-            crashes += list_queue(crashes_or_dir)
-        if include_hangs:
-            crashes += list_hangs(crashes_or_dir)
+        if net_target:
+            crashes = _network_inputs(crashes_or_dir, include_queue, include_hangs)
+        else:
+            crashes = list_crashes(crashes_or_dir)
+            if include_queue:
+                crashes += list_queue(crashes_or_dir)
+            if include_hangs:
+                crashes += list_hangs(crashes_or_dir)
     else:
         crashes = list(crashes_or_dir)
     results = triage(crashes, cmd=cmd, cmds=cmds, net_target=net_target,
-                     timeout=timeout, repo=repo)
+                     timeout=timeout, repo=repo, input_mode=input_mode, preload=preload)
     if sarif_path:
-        from .runner import write_sarif
+        from .results import write_sarif
         write_sarif(results, sarif_path)
     return results

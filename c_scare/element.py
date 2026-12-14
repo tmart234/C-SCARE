@@ -18,6 +18,9 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
+from pydicom.multival import MultiValue
+from pydicom.valuerep import PersonName
+
 try:
     from pydicom.valuerep import EXPLICIT_VR_LENGTH_32
     _LONG_LENGTH_VRS = {str(v) for v in EXPLICIT_VR_LENGTH_32}
@@ -308,7 +311,8 @@ class Element:
             return struct.pack(endian + self._NUMERIC_FMT[vr_upper], value)
         return str(value).encode('ascii', errors='replace')
 
-    def _encode_value(self, little_endian: bool = True) -> bytes:
+    def _encode_value(self, implicit_vr: bool = False,
+                      little_endian: bool = True) -> bytes:
         """Encode value to bytes."""
         if self._raw_value is not None:
             return self._raw_value
@@ -323,7 +327,7 @@ class Element:
             # A tuple on AT is one (group, element) tag, matching both Tag()
             # and pydicom. A *list* on AT is still several tags.
             return self._encode_scalar(self.value, little_endian)
-        elif isinstance(self.value, (list, tuple)):
+        elif isinstance(self.value, (list, tuple, MultiValue)):
             # Multi-valued element. Binary VRs concatenate their packed values;
             # text VRs join with the backslash delimiter (PS3.5 §6.4). Without
             # this a list fell through to str(), emitting a Python repr like
@@ -335,8 +339,13 @@ class Element:
                 'ascii', errors='replace')
         elif self.value is None:
             return b''
+        elif isinstance(self.value, Sequence):
+            return self.value.encode(
+                implicit_vr=implicit_vr, little_endian=little_endian)
+        elif isinstance(self.value, PersonName):
+            return self.value.encode()
         elif hasattr(self.value, 'encode'):
-            # Sequence or EncapsulatedPixelData
+            # EncapsulatedPixelData or another byte-producing value
             return self.value.encode(little_endian=little_endian)
         else:
             return str(self.value).encode('ascii', errors='replace')
@@ -352,14 +361,19 @@ class Element:
             bio.write(self.tag.encode(little_endian))
         
         # Value bytes
-        val_bytes = self._encode_value(little_endian)
+        val_bytes = self._encode_value(implicit_vr, little_endian)
 
         # Pad to even length (unless raw length override)
         if self._raw_length is None:
             val_bytes = pad_to_even(val_bytes, self.vr)
 
         # Length
-        length = self._raw_length if self._raw_length is not None else len(val_bytes)
+        if self._raw_length is not None:
+            length = self._raw_length
+        elif isinstance(self.value, Sequence) and self.value.undefined_length:
+            length = 0xFFFFFFFF
+        else:
+            length = len(val_bytes)
 
         # Long form only for genuine long VRs or a raw-length override that
         # overflows 16 bits; a natural value over 64 KiB keeps the short header
@@ -459,8 +473,8 @@ class Dataset:
             try:
                 from pydicom.datadict import tag_for_keyword
                 tag = tag_for_keyword(key)
-                if tag:
-                    return self._elements.get((tag.group << 16) | tag.element)
+                if tag is not None:
+                    return self._elements.get(int(tag))
             except ImportError:
                 pass
             raise KeyError(f"Unknown keyword: {key}")
@@ -528,6 +542,7 @@ class Dataset:
             if elem.VR == 'SQ' and recursive:
                 # Handle sequence
                 seq = Sequence()
+                seq.undefined_length = bool(elem.is_undefined_length)
                 for item in elem.value:
                     seq.items.append(cls.from_pydicom(item, recursive))
                 result._add(Element(elem.tag.group, elem.tag.element, 'SQ', seq))

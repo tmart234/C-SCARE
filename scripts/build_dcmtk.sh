@@ -33,9 +33,9 @@
 #                      speed, and one sanitizer-only worker tree per entry
 #                      in SANITIZERS is built under fuzz/build-san-<san>/
 #                      with AFL_SAN_NO_INST=1 (forkserver, no PC instr).
-#                      scripts/fuzz_file.sh routes suspicious inputs to
-#                      those workers via afl-fuzz -w; triage replays
-#                      through them (c-scare greybox triage --sand).
+#                      scripts/fuzz_file.sh routes suspicious
+#                      inputs to those workers via afl-fuzz -w; triage
+#                      replays through them (c-scare greybox triage --sand).
 #                      The AFLNet network track has no -w support, so it is
 #                      always built with the sanitizers inline.
 #
@@ -155,6 +155,48 @@ CMAKE_COMMON_ARGS=(
     -DDCMTK_WITH_THREADS=ON
 )
 
+build_configuration_fingerprint() {
+    local cc="$1" cxx="$2" afl_root="$3" variant="$4"
+    {
+        printf '%s\0' "${DCMTK_SRC}" "${cc}" "${cxx}" "${afl_root}" \
+            "${variant}" "${CFLAGS}" "${CXXFLAGS}" \
+            "${CMAKE_COMMON_ARGS[@]}" "${EXTRA_ARGS[@]}"
+        sha256sum "${cc}" "${cxx}"
+        env | LC_ALL=C sort | grep -E '^AFL_(USE_|SAN_|LLVM_|CC=|CXX=|HARDEN=|DONT_OPTIMIZE=|NO_BUILTIN=|INST_RATIO=)' || true
+    } | sha256sum | awk '{print $1}'
+}
+
+prepare_build_directory() {
+    local build_dir="$1" fingerprint="$2"
+    local signature_file="${build_dir}/cscare-build-config.sha256"
+    if [[ -f "${build_dir}/CMakeCache.txt" ]] && \
+       [[ ! -f "${signature_file}" || "$(<"${signature_file}")" != "${fingerprint}" ]]; then
+        echo "[build_dcmtk] refusing incompatible or untracked cached build: ${build_dir}" >&2
+        echo "[build_dcmtk] preserve any needed artifacts, then explicitly remove that generated build directory and rerun" >&2
+        return 1
+    fi
+    mkdir -p "${build_dir}"
+    printf '%s\n' "${fingerprint}" >"${signature_file}"
+}
+
+verify_binary_instrumentation() {
+    local binary="$1" symbols variable pattern specification
+    symbols="$(nm "${binary}")" || return 1
+    for specification in 'AFL_USE_ASAN __asan_init' \
+        'AFL_USE_UBSAN __ubsan_handle_' 'AFL_USE_MSAN __msan_init'; do
+        read -r variable pattern <<<"${specification}"
+        if [[ -n "${!variable:-}" ]]; then
+            if ! grep -q "${pattern}" <<<"${symbols}"; then
+                echo "[build_dcmtk] ${binary} lacks requested ${variable} instrumentation" >&2
+                return 1
+            fi
+        elif grep -q "${pattern}" <<<"${symbols}"; then
+            echo "[build_dcmtk] ${binary} contains unexpected ${variable} instrumentation" >&2
+            return 1
+        fi
+    done
+}
+
 # Provenance manifest — consumed by scripts/campaign.sh and scripts/coverage.sh.
 write_manifest() {
     local build_dir="$1" cc="$2" variant="$3"
@@ -192,6 +234,9 @@ write_manifest() {
             echo "aflpp_describe=$(git -C "${REPO_ROOT}/fuzz/aflplusplus" describe --tags --always 2>/dev/null || echo unknown)"
         fi
         echo "build_variant=${variant}"
+        echo "build_configuration_sha256=$(<"${build_dir}/cscare-build-config.sha256")"
+        echo "instrumentation_verified=yes"
+        grep -E '^CMAKE_(C|CXX)_FLAGS[^:]*:' "${build_dir}/CMakeCache.txt" || true
     } >"${manifest}"
     echo "[build_dcmtk] manifest: ${manifest}"
 }
@@ -206,25 +251,31 @@ build_track() {
 
     echo "[build_dcmtk] === ${variant} track → ${build_dir}"
     echo "[build_dcmtk]     CC=${cc}"
-    mkdir -p "${build_dir}"
+    local fingerprint
+    fingerprint="$(build_configuration_fingerprint "${cc}" "${cxx}" "${afl_root}" "${variant}")"
+    prepare_build_directory "${build_dir}" "${fingerprint}"
     (
         cd "${build_dir}"
         export CC="${cc}" CXX="${cxx}" AFL_PATH="${afl_root}"
-        cmake "${DCMTK_SRC}" "${CMAKE_COMMON_ARGS[@]}" "${EXTRA_ARGS[@]}"
+        cmake "${DCMTK_SRC}" "${CMAKE_COMMON_ARGS[@]}" \
+            -DCMAKE_C_FLAGS="${CFLAGS}" -DCMAKE_CXX_FLAGS="${CXXFLAGS}" \
+            "${EXTRA_ARGS[@]}"
         cmake --build . --parallel "${JOBS}" --target "${targets[@]}"
     )
-    write_manifest "${build_dir}" "${cc}" "${variant}"
 
     echo "[build_dcmtk] ${variant} built:"
     for bin in "${targets[@]}"; do
         local path
         path=$(find "${build_dir}" -type f -name "${bin}" -executable | head -1)
         if [[ -n "${path}" ]]; then
+            verify_binary_instrumentation "${path}" || return 1
             echo "  ${path}"
         else
             echo "  ${bin}: MISSING"
+            return 1
         fi
     done
+    write_manifest "${build_dir}" "${cc}" "${variant}"
 }
 
 # File / parser / SCU track — AFL++ afl-clang-fast (LLVM mode).

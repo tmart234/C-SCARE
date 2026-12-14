@@ -373,10 +373,13 @@ class EncapsulatedPixelData:
     @classmethod
     def from_pydicom(cls, elem) -> 'EncapsulatedPixelData':
         """Create from pydicom pixel data element."""
+        value = getattr(elem, 'value', None)
+        if isinstance(value, bytes):
+            return cls.parse(value)
+
         epd = cls()
-        
-        if hasattr(elem, 'value') and hasattr(elem.value, '__iter__'):
-            for i, fragment in enumerate(elem.value):
+        if value is not None and hasattr(value, '__iter__'):
+            for fragment in value:
                 if hasattr(fragment, 'tobytes'):
                     epd.add_fragment(fragment.tobytes())
                 elif isinstance(fragment, bytes):
@@ -414,8 +417,9 @@ class PixelData:
         
     def expected_size(self) -> int:
         """Calculate expected pixel data size."""
-        bytes_per_sample = self.bits_allocated // 8
-        return self.rows * self.cols * self.samples_per_pixel * bytes_per_sample
+        bits = (self.rows * self.cols * self.samples_per_pixel
+            * self.bits_allocated)
+        return (bits + 7) // 8
     
     def set_data(self, data: bytes) -> 'PixelData':
         """Set raw pixel data."""
@@ -430,7 +434,7 @@ class PixelData:
     
     def encode(self, little_endian: bool = True) -> bytes:
         """Return pixel data bytes."""
-        if self.data:
+        if self.data is not None:
             return self.data
         return self.generate_data().data
     
@@ -620,7 +624,7 @@ if HAS_SCAPY:
 
         def do_build(self):
             """Build the complete encapsulated pixel data bytes."""
-            from scapy.packet import raw as scapy_raw
+            from scapy.compat import raw as scapy_raw
             bio = BytesIO()
 
             # Basic Offset Table
@@ -835,7 +839,7 @@ class PixelFuzzer:
 
     def _apply_scapy_strategy(self, strategy: str, seed: bytes) -> bytes:
         """Apply strategy using Scapy packet layers."""
-        from scapy.packet import raw as scapy_raw
+        from scapy.compat import raw as scapy_raw
 
         if strategy == self.STRATEGY_FUZZ_LENGTHS:
             # Fuzz fragment length fields - causes buffer over/under-reads

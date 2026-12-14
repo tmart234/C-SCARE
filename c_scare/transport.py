@@ -29,6 +29,8 @@ from typing import Any, Dict, NamedTuple, Optional
 __all__ = [
     'REGION_DATA_SET',
     'REGION_WHOLE_FILE',
+    'DIMSE_STORE_REASONS',
+    'is_dimse_store_accepted',
     'StoreOutcome',
     'RetrieveOutcome',
     'Transport',
@@ -47,6 +49,28 @@ REGION_DATA_SET = 'data_set'
 REGION_WHOLE_FILE = 'whole_file'
 
 
+#: DIMSE reasons for which the payload reached the target-side exchange. The
+#: others are negotiation, dependency, or local transport failures and support
+#: no conclusion about the parser.
+DIMSE_STORE_REASONS = {
+    'unavailable': False,
+    'rejected': False,
+    'no_context': False,
+    'unreachable': False,
+    'refused': False,
+    'reset': False,
+    'timeout': False,
+    'no_status': True,
+}
+
+
+def is_dimse_store_accepted(status: Optional[int]) -> bool:
+    """True for DIMSE Success and warning statuses that stored the object."""
+    if status is None:
+        return False
+    return status == 0x0000 or (status & 0xF000) == 0xB000
+
+
 class StoreOutcome(NamedTuple):
     """What one store attempt did, whatever protocol performed it.
 
@@ -57,20 +81,41 @@ class StoreOutcome(NamedTuple):
     accepted: bool
     status: Optional[int]
     reason: Optional[str]
+    reached_parser: Optional[bool] = None
 
     @property
     def delivered(self) -> bool:
         """True when the payload reached the archive's parser.
 
-        A status means it certainly did. Otherwise the reason decides: a
-        connection that dropped is the target's doing and a finding, while a
-        rejected association or a missing dependency means the payload never
-        arrived and the run learned nothing.
+        Transport-stage evidence takes precedence. A connection error alone
+        does not prove delivery; it may have happened before association.
         """
+        if self.reached_parser is not None:
+            return self.reached_parser
         if self.status is not None:
             return True
         head = str(self.reason).split(':')[0]
-        return head in ('refused', 'reset', 'timeout', 'no_status')
+        return DIMSE_STORE_REASONS.get(head, False)
+
+    @classmethod
+    def from_dimse(cls, status: Optional[int], reason: Optional[str] = None, *,
+                   reached_parser: Optional[bool] = None
+                   ) -> 'StoreOutcome':
+        head = str(reason).split(':')[0]
+        if reached_parser is None:
+            reached_parser = status is not None or DIMSE_STORE_REASONS.get(head, False)
+        return cls(
+            is_dimse_store_accepted(status), status, reason, reached_parser)
+
+    @classmethod
+    def from_http(cls, status: Optional[int], reason: Optional[str] = None
+                  ) -> 'StoreOutcome':
+        accepted = status in (200, 202)
+        # A refusal may happen in authentication, routing, multipart handling,
+        # or DICOM parsing. Only storage acceptance proves that the instance
+        # reached the archive parser; treating every HTTP status as delivery
+        # turns a 401 into a clean parser result for a test that never ran.
+        return cls(accepted, status, reason, accepted)
 
 
 class RetrieveOutcome(NamedTuple):
@@ -93,7 +138,9 @@ class Transport:
     def store(self, payload: bytes, *, sop_class_uid: str,
               sop_instance_uid: str, transfer_syntax: Optional[str] = None,
               study_instance_uid: Optional[str] = None,
-              timeout: float = 10.0) -> StoreOutcome:
+              timeout: float = 10.0,
+              called_ae: Optional[str] = None,
+              calling_ae: Optional[str] = None) -> StoreOutcome:
         raise NotImplementedError
 
     def retrieve(self, *, sop_class_uid: str, sop_instance_uid: str,
@@ -124,15 +171,17 @@ class DimseTransport(Transport):
         return (self.host, self.port)
 
     def store(self, payload, *, sop_class_uid, sop_instance_uid,
-              transfer_syntax=None, study_instance_uid=None, timeout=10.0):
+              transfer_syntax=None, study_instance_uid=None, timeout=10.0,
+              called_ae=None, calling_ae=None):
         from . import deliver
         outcome = deliver.send_cstore_outcome(
             self.target, payload, sop_class_uid, sop_instance_uid,
             transfer_syntax=transfer_syntax, timeout=timeout,
-            called_ae=self.called_ae, calling_ae=self.calling_ae)
-        from .monitor import stored_successfully
-        return StoreOutcome(stored_successfully(outcome.status),
-                            outcome.status, outcome.reason)
+            called_ae=called_ae or self.called_ae,
+            calling_ae=calling_ae or self.calling_ae)
+        if isinstance(outcome, StoreOutcome):
+            return outcome
+        return StoreOutcome.from_dimse(outcome.status, outcome.reason)
 
     def retrieve(self, *, sop_class_uid, sop_instance_uid,
                  study_instance_uid=None, series_instance_uid=None,
@@ -141,8 +190,10 @@ class DimseTransport(Transport):
         outcome = retrieve_instance(
             self.target, sop_class_uid, sop_instance_uid,
             transfer_syntax=transfer_syntax, timeout=timeout,
-            called_ae=self.called_ae, calling_ae=self.calling_ae)
-        return RetrieveOutcome(outcome.data, outcome.reason)
+            called_ae=self.called_ae, calling_ae=self.calling_ae,
+            study_instance_uid=study_instance_uid,
+            series_instance_uid=series_instance_uid)
+        return outcome
 
 
 @dataclass
@@ -161,12 +212,13 @@ class DicomWebTransport(Transport):
     carries_whole_file: bool = True
 
     def store(self, payload, *, sop_class_uid, sop_instance_uid,
-              transfer_syntax=None, study_instance_uid=None, timeout=30.0):
+              transfer_syntax=None, study_instance_uid=None, timeout=30.0,
+              called_ae=None, calling_ae=None):
         from . import dicomweb
         outcome = dicomweb.stow_rs(
             self.base_url, [payload], timeout=timeout,
             headers=self.headers, verify_tls=self.verify_tls)
-        return StoreOutcome(outcome.accepted, outcome.status, outcome.reason)
+        return StoreOutcome.from_http(outcome.status, outcome.reason)
 
     def retrieve(self, *, sop_class_uid, sop_instance_uid,
                  study_instance_uid=None, series_instance_uid=None,
@@ -182,6 +234,17 @@ class DicomWebTransport(Transport):
             self.base_url, study_instance_uid, series_instance_uid,
             sop_instance_uid, timeout=timeout, headers=self.headers,
             verify_tls=self.verify_tls)
+        if data is not None:
+            from .carrier import Carrier, CarrierError
+            try:
+                instance = Carrier.from_bytes(data)
+            except CarrierError:
+                return RetrieveOutcome(None, 'invalid_instance')
+            if (instance.sop_class_uid != sop_class_uid
+                    or instance.sop_instance_uid != sop_instance_uid
+                    or instance.text_of(0x0020000D) != study_instance_uid
+                    or instance.text_of(0x0020000E) != series_instance_uid):
+                return RetrieveOutcome(None, 'no_matching_instance')
         return RetrieveOutcome(data, outcome.reason)
 
 

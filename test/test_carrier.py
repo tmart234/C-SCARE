@@ -41,6 +41,30 @@ def _explicit_element(tag: int, vr: bytes, value: bytes) -> bytes:
         '<H', len(value)) + value
 
 
+@pytest.mark.parametrize('vr,value', [('SV', -1), ('UV', 1)])
+def test_scanner_handles_every_long_numeric_vr(vr, value):
+    from c_scare.element import Dataset, Element
+    blob = (Dataset() / Element(0x0009, 0x1001, vr, value)
+            / Element(0x0010, 0x0010, 'PN', 'Review')).encode()
+    carrier = Carrier.from_dataset(blob, EXPLICIT_VR_LITTLE_ENDIAN)
+    assert not carrier.has_tail
+    assert carrier.text_of(TAG_PATIENT_NAME) == 'Review'
+    assert carrier.find(0x00091001).declared_length == 8
+
+
+@pytest.mark.parametrize('little', [True, False])
+def test_numeric_edits_use_carrier_byte_order(little):
+    from c_scare.element import Element
+    syntax = EXPLICIT_VR_LITTLE_ENDIAN if little else EXPLICIT_VR_BIG_ENDIAN
+    original = Element(0x0028, 0x0010, 'US', 1).encode(little_endian=little)
+    carrier = Carrier.from_dataset(original, syntax)
+    edit = carrier.edit()
+    edit.set_value(0x00280010, 'US', 64)
+    rendered = Carrier.from_dataset(edit.to_bytes(), syntax)
+    assert rendered.value_of(0x00280010) == struct.pack('<H' if little else '>H', 64)
+    assert carrier.dataset == original
+
+
 # ---------------------------------------------------------------------------
 # Round-trip fidelity
 # ---------------------------------------------------------------------------

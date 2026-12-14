@@ -76,6 +76,53 @@ class TestRegionAndCarriage:
 
 
 class TestTransportSelection:
+    def test_intentionally_implicit_recipe_keeps_its_encoding(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from c_scare import runner
+        from c_scare.attacks import ParserAttacks
+        channel = Mock(carries_whole_file=False)
+        channel.name = 'dimse'
+        channel.store.return_value = transport.StoreOutcome.from_dimse(0)
+        case = ParserAttacks.explicit_vr_in_implicit_dataset()
+        runner._deliver(SimpleNamespace(_transport=channel), case, ('127.0.0.1', 1), 1)
+        assert channel.store.call_args.args[0] == case.payload
+        assert channel.store.call_args.kwargs['transfer_syntax'] == '1.2.840.10008.1.2'
+
+    @pytest.mark.parametrize('key', ['sop_class_uid', 'sop_instance_uid',
+                                     'study_instance_uid', 'series_instance_uid'])
+    def test_wado_rejects_an_unrelated_instance(self, monkeypatch, key):
+        from c_scare.file import secondary_capture_carrier
+        from c_scare.carrier import Carrier
+        payload = secondary_capture_carrier()
+        instance = Carrier.from_bytes(payload)
+        identity = {
+            'sop_class_uid': instance.sop_class_uid,
+            'sop_instance_uid': instance.sop_instance_uid,
+            'study_instance_uid': instance.text_of(0x0020000D),
+            'series_instance_uid': instance.text_of(0x0020000E),
+        }
+        identity[key] = '1.2.3.999'
+        monkeypatch.setattr(dicomweb, 'wado_rs_instance', lambda *args, **kwargs:
+                            (payload, dicomweb.WebOutcome(200, None)))
+        outcome = self.WEB_T.retrieve(**identity)
+        assert outcome.data is None
+        assert outcome.reason == 'no_matching_instance'
+
+    def test_dicomweb_smoke_never_opens_dimse(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from c_scare import runner, deliver
+        stow = Mock(return_value=dicomweb.WebOutcome(200, None))
+        dimse = Mock()
+        monkeypatch.setattr(dicomweb, 'stow_rs', stow)
+        monkeypatch.setattr(deliver, 'send_cstore_outcome', dimse)
+        args = SimpleNamespace(dicomweb_url='http://example.invalid/dicom-web')
+        assert runner._run_cstore_smoke(args, ('127.0.0.1', 11112)) == 0
+        dimse.assert_not_called()
+        assert stow.call_args.args[0] == args.dicomweb_url
+        assert runner.is_part10(stow.call_args.args[1][0])
+
     def test_an_explicit_target_wins_over_args(self):
         """Delivery paths are handed a resolved address; it is authoritative.
 
@@ -111,6 +158,110 @@ class TestTransportSelection:
     WEB_T = transport.DicomWebTransport(base_url="http://x/dicom-web")
 
 
+class TestCanonicalOutcomes:
+    def test_legacy_dimse_outcome_keeps_two_field_tuple_contract(self):
+        from c_scare import deliver
+
+        outcome = deliver.CStoreOutcome(0x0000, None)
+
+        assert tuple(outcome) == (0x0000, None)
+        assert outcome.accepted is True
+        assert outcome.delivered is True
+
+    def test_dimse_adapter_normalizes_legacy_outcome(self, monkeypatch):
+        from c_scare import deliver
+
+        legacy = deliver.CStoreOutcome(0x0000, None)
+        monkeypatch.setattr(
+            deliver, 'send_cstore_outcome', lambda *args, **kwargs: legacy)
+
+        outcome = transport.DimseTransport().store(
+            b'dataset', sop_class_uid='1.2.3', sop_instance_uid='1.2.4')
+
+        assert isinstance(outcome, transport.StoreOutcome)
+        assert outcome.accepted is True
+
+    def test_client_retrieval_uses_canonical_type(self):
+        from c_scare import client
+
+        assert client.RetrieveOutcome is transport.RetrieveOutcome
+
+    def test_retrieve_helper_forwards_timeout(self, monkeypatch):
+        from c_scare import client
+
+        calls = {}
+
+        class FakeSession:
+            last_reject = {'source': 1}
+            last_error = None
+
+            def __init__(self, *args, **kwargs):
+                calls['init'] = (args, kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def associate(self, *args, **kwargs):
+                return False
+
+        monkeypatch.setattr(client, 'DICOMSession', FakeSession)
+
+        client.retrieve_instance(
+            ('127.0.0.1', 104), '1.2.3', '1.2.4', timeout=0.25,
+            study_instance_uid='1.2.5', series_instance_uid='1.2.6')
+
+        assert calls['init'][1] == {'read_timeout': 0.25}
+
+    def test_http_authentication_rejection_never_reaches_parser(self):
+        outcome = transport.StoreOutcome.from_http(401, 'rejected')
+
+        assert outcome.accepted is False
+        assert outcome.delivered is False
+
+    @pytest.mark.parametrize('status', [200, 202])
+    def test_accepted_stow_statuses_reach_parser(self, status):
+        outcome = transport.StoreOutcome.from_http(status, 'rejected')
+
+        assert outcome.delivered is True
+
+    @pytest.mark.parametrize('status', [400, 401, 403, 409, 415, 500])
+    def test_http_refusal_does_not_claim_parser_reach(self, status):
+        outcome = transport.StoreOutcome.from_http(status, 'rejected')
+
+        assert outcome.delivered is False
+
+    def test_runner_treats_http_auth_rejection_as_undelivered(self):
+        import argparse
+        from c_scare.attacks import AttackResult
+        from c_scare import runner
+
+        class RejectingTransport:
+            name = 'dicomweb'
+            carries_whole_file = True
+
+            def store(self, *args, **kwargs):
+                return transport.StoreOutcome.from_http(401, 'rejected')
+
+        args = argparse.Namespace(
+            delivery='cstore', mutate=None, dry_run=None,
+            max_associations=None, cstore_file=None, store_sop=None,
+            store_transfer_syntax=None, _transport=RejectingTransport())
+        result = AttackResult(
+            name='auth-gated', category='parser', payload=b'DICM',
+            description='auth gated', expected_behavior='reach parser',
+            metadata={'delivery_hint': 'cstore', 'sop_class_uid': '1.2.3'})
+
+        response, error = runner._deliver(
+            args, result, ('127.0.0.1', 80), 1.0)
+
+        assert response is None
+        assert error == 'undelivered:rejected'
+        assert result.metadata['cstore_status'] == 401
+
+
 class TestMultipart:
     """DICOM instances travel as multipart parts, byte for byte."""
 
@@ -137,6 +288,46 @@ class TestMultipart:
             assert dicomweb.WebOutcome(status, None).accepted is True
         for status in (400, 409, 500, None):
             assert dicomweb.WebOutcome(status, "rejected").accepted is False
+
+
+class TestHttpReceiveSafety:
+    @pytest.mark.parametrize('location', [
+        '/same-origin', 'http://localhost:1/other-origin', 'http://other.invalid/',
+    ])
+    def test_redirects_are_observed_without_resending_credentials(self, location):
+        requests = []
+
+        class Redirect(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append((self.path, self.headers.get('Authorization')))
+                self.send_response(302)
+                self.send_header('Location', location)
+                self.end_headers()
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Redirect) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                outcome = dicomweb._request(
+                    f'http://127.0.0.1:{server.server_port}/original', method='GET',
+                    headers={'Authorization': 'Bearer dummy'}, timeout=1)
+            finally:
+                server.shutdown()
+                worker.join()
+        assert outcome.status == 302
+        assert outcome.reason == 'redirect_not_followed'
+        assert requests == [('/original', 'Bearer dummy')]
+
+    def test_response_limit_is_receive_only(self):
+        response = io.BytesIO(b'abcd')
+        with pytest.raises(ValueError, match='byte limit'):
+            dicomweb._read_body(response, float('inf'), 3)
+        assert dicomweb._read_body(io.BytesIO(b'abcd'), float('inf'), None) == b'abcd'
+        with pytest.raises(TimeoutError):
+            dicomweb._read_body(io.BytesIO(b'abcd'), 0, None)
 
 
 class _Archive(BaseHTTPRequestHandler):
@@ -246,6 +437,20 @@ class TestWholeFileRoundTrip:
             series_instance_uid=result.metadata["series_instance_uid"])
         verdict = polyglot.compare_after_pipeline(result.payload, back.data)
         assert verdict.outcome == polyglot.SURVIVED_STRIPPED
+
+    def test_invalid_retrieved_executable_is_not_intact(self):
+        from c_scare import polyglot
+
+        result = self._payload()
+        retrieved = bytearray(result.payload)
+        struct.pack_into('<I', retrieved, 0x3C, len(retrieved) + 4096)
+
+        verdict = polyglot.compare_after_pipeline(
+            result.payload, bytes(retrieved))
+
+        assert polyglot.validate_pe(bytes(retrieved))
+        assert verdict.outcome == polyglot.SURVIVED_ALTERED
+        assert 'structurally invalid' in verdict.detail
 
     def test_a_dead_endpoint_is_named_not_raised(self):
         carrier = transport.DicomWebTransport(
@@ -419,6 +624,30 @@ class TestDimseRetrievalFidelity:
 
         verdict = polyglot.compare_after_pipeline(result.payload, rewritten)
         assert verdict.outcome == polyglot.SURVIVED_ALTERED
+
+    def test_one_matching_private_element_cannot_hide_another_changed_one(self):
+        from c_scare import polyglot
+        from c_scare.attacks import CVEAttacks
+        from c_scare.carrier import Carrier
+
+        result = next(
+            item for item in CVEAttacks.cve_2019_11687_polyglot()
+            if item.name == 'cve_2019_11687_11_fragmented_zones')
+        values = polyglot._private_values(result.payload)
+        assert len(values) == 2
+        changed_tag = next(iter(values))
+        carrier = Carrier.from_bytes(result.payload)
+        edit = carrier.edit()
+        edit.set_value(
+            changed_tag, 'OB', b'X' * len(values[changed_tag]), 'rewrite')
+        retrieved = bytearray(edit.to_part10())
+        retrieved[:128] = b'\x00' * 128
+
+        verdict = polyglot.compare_after_pipeline(
+            result.payload, bytes(retrieved))
+
+        assert verdict.outcome == polyglot.SURVIVED_ALTERED
+        assert '1 of 2' in verdict.detail
 
     def test_an_unconvertible_element_costs_that_element_not_the_verdict(self):
         """A retrieved object may be worse-formed than the one we sent.

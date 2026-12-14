@@ -47,6 +47,7 @@ Example::
 import hashlib
 import os
 import time
+import uuid
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Tuple
 
 from .carrier import (
@@ -57,7 +58,7 @@ from .carrier import (
 from .element import Dataset, Element
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from .attacks import AttackResult as Attack
+    from .results import AttackResult as Attack
 else:  # An attack is anything with `.payload: bytes` and `.metadata: dict`.
     Attack = object
 
@@ -65,7 +66,9 @@ __all__ = [
     'CarriedPayload',
     'DEFAULT_STORE_SOP',
     'DEFAULT_STORE_TRANSFER_SYNTAX',
+    'VolumeIdentity',
     'carry',
+    'volume_identity_for_result',
     'rss_pressure_bytes',
     'smoke_dataset',
 ]
@@ -107,8 +110,18 @@ class CarriedPayload(NamedTuple):
     part10: bytes
 
 
+class VolumeIdentity(NamedTuple):
+    """Study/series/patient identity shared by every slice in one test volume."""
+
+    study_instance_uid: str
+    series_instance_uid: str
+    patient_id: str
+    patient_name: str
+
+
 def _unique_uid(suffix: int) -> str:
-    return f"1.2.826.0.1.3680043.10.543.{time.time_ns()}.{suffix}"
+    random_component = uuid.uuid4().int % (10 ** 30)
+    return f"1.2.826.0.1.3680043.10.543.{random_component}.{suffix}"
 
 
 def _uid_hash(value: str) -> int:
@@ -132,6 +145,25 @@ def _slice_uid_for_result(result: 'Attack', carrier: Carrier,
     return (
         f"1.2.826.0.1.3680043.10.543.{_uid_hash(run_id)}."
         f"{_uid_hash(result.name)}.{_uid_hash(source_id)}.{suffix}"
+    )
+
+
+def volume_identity_for_result(result: Optional['Attack']) -> VolumeIdentity:
+    """Create the shared identity for a multi-slice carried test case."""
+    if result is None:
+        patient_suffix = uuid.uuid4().int & 0xFFFFFFFF
+        return VolumeIdentity(_unique_uid(2), _unique_uid(3),
+                              f"CSCARE-{patient_suffix:x}",
+                              'C-SCARE^Smoke')
+    run_id = os.environ.get('CSCARE_DAST_RUN_ID')
+    name = getattr(result, 'name', 'carrier')
+    patient_suffix = (_uid_hash(f"{run_id}:{name}")
+                      if run_id else uuid.uuid4().int & 0xFFFFFFFF)
+    return VolumeIdentity(
+        _series_uid_for_result(result, 2),
+        _series_uid_for_result(result, 3),
+        f"CSCARE-{patient_suffix:x}",
+        f"C-SCARE^{name[:48]}",
     )
 
 
@@ -187,7 +219,22 @@ def _apply_field_overrides(edit, overrides: Dict[str, str]) -> None:
         _edit_set(edit, keyword, value, 'cstore_field_overrides')
 
 
-def _stamp_identity(edit, result: 'Attack', carrier: Carrier) -> str:
+def _write_identity(edit, sop_instance: str,
+                    identity: VolumeIdentity) -> None:
+    _edit_set(edit, 'SOPInstanceUID', sop_instance, 'identity')
+    # Keep the Part-10 rendering self-consistent: (0002,0003) names the same
+    # instance as (0008,0018). Nothing of group 0002 crosses a C-STORE
+    # association, so this is purely for the file an operator inspects.
+    edit.set_file_meta(0x00020003, 'UI', sop_instance, 'identity')
+    _edit_set(edit, 'StudyInstanceUID', identity.study_instance_uid, 'identity')
+    _edit_set(edit, 'SeriesInstanceUID', identity.series_instance_uid, 'identity')
+    _edit_set(edit, 'PatientName', identity.patient_name, 'identity')
+    _edit_set(edit, 'PatientID', identity.patient_id, 'identity')
+
+
+def _stamp_identity(edit, result: 'Attack', carrier: Carrier,
+                    volume_identity: Optional[VolumeIdentity] = None,
+                    sop_instance_uid: Optional[str] = None) -> str:
     """Give this delivery its own identity so attacks cannot collide.
 
     Every copy of the carrier gets a fresh Study/Series/SOP Instance UID and a
@@ -195,28 +242,16 @@ def _stamp_identity(edit, result: 'Attack', carrier: Carrier) -> str:
     another's on the target and the operator can tell from the archive which
     test produced which stored instance.
     """
-    sop_instance = _slice_uid_for_result(result, carrier, 1)
-    study_instance = _series_uid_for_result(result, 2)
-    series_instance = _series_uid_for_result(result, 3)
-    run_id = os.environ.get('CSCARE_DAST_RUN_ID')
-    patient_suffix = _uid_hash(f"{run_id}:{result.name}") if run_id else time.time_ns() & 0xFFFFFFFF
-    patient_id = f"CSCARE-{patient_suffix:x}"
-    patient_name = f"C-SCARE^{result.name[:48]}"
-
-    _edit_set(edit, 'SOPInstanceUID', sop_instance, 'identity')
-    # Keep the Part-10 rendering self-consistent: (0002,0003) names the same
-    # instance as (0008,0018). Nothing of group 0002 crosses a C-STORE
-    # association, so this is purely for the file an operator inspects.
-    edit.set_file_meta(0x00020003, 'UI', sop_instance, 'identity')
-    _edit_set(edit, 'StudyInstanceUID', study_instance, 'identity')
-    _edit_set(edit, 'SeriesInstanceUID', series_instance, 'identity')
-    _edit_set(edit, 'PatientName', patient_name, 'identity')
-    _edit_set(edit, 'PatientID', patient_id, 'identity')
+    identity = volume_identity or volume_identity_for_result(result)
+    sop_instance = sop_instance_uid or _slice_uid_for_result(result, carrier, 1)
+    _write_identity(edit, sop_instance, identity)
 
     result.metadata['cstore_file_base_sop_instance_uid'] = sop_instance
-    result.metadata['cstore_file_base_study_instance_uid'] = study_instance
-    result.metadata['cstore_file_base_series_instance_uid'] = series_instance
-    result.metadata['cstore_file_base_patient_id'] = patient_id
+    result.metadata['cstore_file_base_study_instance_uid'] = identity.study_instance_uid
+    result.metadata['cstore_file_base_series_instance_uid'] = identity.series_instance_uid
+    result.metadata['cstore_file_base_patient_id'] = identity.patient_id
+    result.metadata.setdefault('study_instance_uid', identity.study_instance_uid)
+    result.metadata.setdefault('series_instance_uid', identity.series_instance_uid)
     return sop_instance
 
 
@@ -508,13 +543,15 @@ def _merge_attack_dataset(edit, carrier: Carrier,
     if not blob:
         return 0, 0, 0
     implicit, little = _attack_dataset_encoding(result)
+    preserve_order = bool(result.metadata.get('preserve_element_order'))
 
     def _skip_placeholder_identity(elem, value) -> bool:
-        return elem.tag in _IDENTITY_TAGS and _is_placeholder_uid(value)
+        return (not preserve_order and elem.tag in _IDENTITY_TAGS
+                and _is_placeholder_uid(value))
 
     return merge_dataset(edit, blob, implicit_vr=implicit,
                          little_endian=little, label='merge_attack_dataset',
-                         skip=_skip_placeholder_identity)
+                         skip=_skip_placeholder_identity, preserve_order=preserve_order)
 
 
 def _transfer_syntax_for(carrier: Carrier, result: Optional['Attack'],
@@ -538,7 +575,9 @@ def _transfer_syntax_for(carrier: Carrier, result: Optional['Attack'],
 
 def carry(carrier: Carrier, result: Optional['Attack'] = None, *,
           transfer_syntax: Optional[str] = None,
-          store_sop: Optional[str] = None) -> CarriedPayload:
+          store_sop: Optional[str] = None,
+          volume_identity: Optional[VolumeIdentity] = None,
+          sop_instance_uid: Optional[str] = None) -> CarriedPayload:
     """Render one attack onto a real DICOM object, ready to store.
 
     ``result`` is any attack: an object with ``payload`` bytes and a
@@ -552,7 +591,9 @@ def carry(carrier: Carrier, result: Optional['Attack'] = None, *,
 
     ``transfer_syntax`` overrides both the attack's declared syntax and the
     carrier's own; ``store_sop`` is the SOP Class to fall back on when neither
-    the carrier nor the attack names one.
+    the carrier nor the attack names one. ``volume_identity`` and
+    ``sop_instance_uid`` let the runner render several carrier slices as one
+    study/series volume while keeping every instance distinct.
     """
     edit = carrier.edit()
     transfer_syntax = _transfer_syntax_for(carrier, result, transfer_syntax)
@@ -561,6 +602,11 @@ def carry(carrier: Carrier, result: Optional['Attack'] = None, *,
                          or DEFAULT_STORE_SOP)
     command_sop_instance = (carrier.sop_instance_uid
                             or f"1.2.826.0.1.3680043.10.543.{int(time.time())}.4")
+
+    if volume_identity is not None or sop_instance_uid is not None:
+        identity = volume_identity or volume_identity_for_result(result)
+        command_sop_instance = sop_instance_uid or command_sop_instance
+        _write_identity(edit, command_sop_instance, identity)
 
     if result is not None:
         result.metadata['cstore_file'] = carrier.path
@@ -573,9 +619,17 @@ def carry(carrier: Carrier, result: Optional['Attack'] = None, *,
                 len(carrier.dataset) - carrier.tail_offset)
         # Every delivered object gets a fresh identity so one attack's object
         # cannot collide with, or overwrite, another's on the target.
-        command_sop_instance = _stamp_identity(edit, result, carrier)
+        command_sop_instance = _stamp_identity(
+            edit, result, carrier,
+            volume_identity=volume_identity,
+            sop_instance_uid=sop_instance_uid)
         command_sop_class, command_sop_instance = _apply_overlay(
             edit, carrier, result, command_sop_class, command_sop_instance)
+        if (result.metadata.get('preserve_sop_class')
+                and isinstance(result.metadata.get('sop_class_uid'), str)):
+            command_sop_class = result.metadata['sop_class_uid']
+            edit.set_file_meta(0x00020002, 'UI', command_sop_class,
+                               'preserve_sop_class')
 
     return CarriedPayload(edit.to_bytes(), command_sop_class,
                           command_sop_instance, transfer_syntax,

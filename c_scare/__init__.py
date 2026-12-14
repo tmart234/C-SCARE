@@ -31,6 +31,13 @@ from .scapy_dicom import (
     HTJP2K_LOSSLESS_UID,
     HTJP2K_LOSSLESS_RPCL_UID,
     HTJP2K_UID,
+    HTJ2K_LOSSLESS_UID,
+    HTJ2K_LOSSLESS_RPCL_UID,
+    HTJ2K_UID,
+    IMPLEMENTATION_CLASS_UID,
+    DICOM_IMPLEMENTATION_CLASS_UID,
+    DATA_SET_TYPES,
+    DIMSE_STATUS_CODES,
     # SOP Class UIDs (PS3.4)
     VERIFICATION_SOP_CLASS_UID,
     CT_IMAGE_STORAGE_SOP_CLASS_UID,
@@ -54,10 +61,6 @@ from .scapy_dicom import (
     A_RELEASE_RP,
     A_ABORT,
     PresentationDataValueItem,
-    # Transport (reusable DICOM UL socket + framing)
-    DICOMSocket,
-    read_dul_pdu,
-    PDU_HEADER_LEN,
     # Variable Items (PS3.8 Section 9.3.2)
     DICOMVariableItem,
     DICOMApplicationContext,
@@ -81,6 +84,7 @@ from .scapy_dicom import (
     DICOMAETitleField,
     DICOMElementField,
     DICOMUIDField,
+    DICOMUIDFieldRaw,
     DICOMUSField,
     DICOMULField,
     DICOMAEDIMSEField,
@@ -116,6 +120,7 @@ from .scapy_dicom import (
     parse_dimse_status,
     parse_dimse_command_us,
     parse_dimse_command_field,
+    dicom_build_p_data_tf,
     build_presentation_context_rq,
     build_user_information,
     build_user_identity,
@@ -147,6 +152,8 @@ from .scapy_dicom import (
     STATUS_ERR_NO_SUCH_ACTION_TYPE,
     STATUS_ERR_NOT_AUTHORIZED,
 )
+
+from .dul import DICOMSocket, read_dul_pdu, PDU_HEADER_LEN
 
 # DICOM dataset & Part-10 file construction
 from .element import Tag, VR, Element, Dataset, Sequence, hexdump
@@ -183,15 +190,17 @@ from .pixel import (
 )
 
 # DICOM SCU client/session: DICOMSession holds association + DIMSE state and
-# delegates transport to scapy_dicom.DICOMSocket.
+# delegates bounded stream transport to dul.DICOMSocket.
 from .client import DICOMSession
 
 # Rogue SCP (SCU / client fuzzing) and raw network delivery
+from .results import AttackResult, AttackVerdict
 from .server import RawSCP, ConnectionState, Connection
 from .deliver import (
     CStoreOutcome, send_pdu, send_sequence, send_cstore, send_cstore_outcome,
 )
-from .client import RetrieveOutcome, retrieve_instance
+from .transport import StoreOutcome, RetrieveOutcome
+from .client import retrieve_instance
 
 # SCU-side attack workflows (issuer drivers): AE brute, credential brute,
 # sculpted query builder. Query/retrieve flows (c_find/c_get/c_move) live on
@@ -236,6 +245,13 @@ __all__ = [
     "HTJP2K_LOSSLESS_UID",
     "HTJP2K_LOSSLESS_RPCL_UID",
     "HTJP2K_UID",
+    "HTJ2K_LOSSLESS_UID",
+    "HTJ2K_LOSSLESS_RPCL_UID",
+    "HTJ2K_UID",
+    "IMPLEMENTATION_CLASS_UID",
+    "DICOM_IMPLEMENTATION_CLASS_UID",
+    "DATA_SET_TYPES",
+    "DIMSE_STATUS_CODES",
     # SOP Class UIDs
     "VERIFICATION_SOP_CLASS_UID",
     "CT_IMAGE_STORAGE_SOP_CLASS_UID",
@@ -282,6 +298,7 @@ __all__ = [
     "DICOMAETitleField",
     "DICOMElementField",
     "DICOMUIDField",
+    "DICOMUIDFieldRaw",
     "DICOMUSField",
     "DICOMULField",
     "DICOMAEDIMSEField",
@@ -317,6 +334,7 @@ __all__ = [
     "DICOMSocket",
     "read_dul_pdu",
     "PDU_HEADER_LEN",
+    "dicom_build_p_data_tf",
     "DICOMSession",
     "parse_dimse_status",
     "parse_dimse_command_us",
@@ -369,9 +387,10 @@ __all__ = [
     "Fragment", "EncapsulatedPixelData", "PixelData", "PixelFuzzer",
     "extract_frames", "extract_frames_from_file",
     # Rogue server & network delivery
+    "AttackResult", "AttackVerdict",
     "RawSCP", "ConnectionState", "Connection",
     "send_pdu", "send_sequence", "send_cstore", "send_cstore_outcome",
-    "CStoreOutcome", "RetrieveOutcome", "retrieve_instance",
+    "StoreOutcome", "CStoreOutcome", "RetrieveOutcome", "retrieve_instance",
     # SCU-side attack workflows
     "RoleNegotiationResult", "HostileObservation",
     "AETResult", "CredResult", "QR_MODELS",

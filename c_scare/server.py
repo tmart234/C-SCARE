@@ -7,7 +7,7 @@ Rogue DICOM server for fuzzing clients. You control exactly what bytes get sent.
 Example:
     from c_scare import RawSCP, ConnectionState
     from c_scare.scapy_dicom import DICOM, A_ASSOCIATE_AC, A_ABORT
-    from scapy.packet import raw
+    from scapy.compat import raw
     
     scp = RawSCP(port=11112)
     
@@ -31,8 +31,8 @@ Example:
 """
 
 import socket
-import struct
 import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Callable, Dict, List, Optional, Union
@@ -285,18 +285,23 @@ class RawSCP:
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
         self._accept_thread = None
-    
+
     # How long accept() blocks before rechecking ``_running``. This is the
     # worst-case latency of stop(), which joins this loop, so a long poll makes
     # teardown slow; a short one wakes the thread more often for no benefit.
     ACCEPT_POLL_INTERVAL = 0.25
+    PDU_READ_TIMEOUT = 30.0
+    PDU_MAX_BODY_LENGTH = 64 * 1024 * 1024
 
     def _accept_loop(self):
         """Accept connections."""
+        server_socket = self._server_socket
+        if server_socket is None:
+            return
         while self._running:
             try:
-                self._server_socket.settimeout(self.ACCEPT_POLL_INTERVAL)
-                client_sock, addr = self._server_socket.accept()
+                server_socket.settimeout(self.ACCEPT_POLL_INTERVAL)
+                client_sock, addr = server_socket.accept()
                 
                 conn = Connection(socket=client_sock, address=addr)
                 self._connections.append(conn)
@@ -329,7 +334,7 @@ class RawSCP:
                 if self._on_raw:
                     result = self._on_raw(conn, pdu_bytes)
                     if result is not None:
-                        conn.send(result)
+                        self._send_response(conn, result)
                         continue
                 
                 # Parse with Scapy
@@ -352,7 +357,7 @@ class RawSCP:
                 
                 # Send response
                 if response is not None:
-                    conn.send(response)
+                    self._send_response(conn, response)
                 
         except Exception as e:
             print(f"[RawSCP] Error: {e}")
@@ -364,34 +369,29 @@ class RawSCP:
                 self._connections.remove(conn)
     
     def _recv_pdu(self, conn: Connection) -> bytes:
-        """Receive complete PDU."""
-        try:
-            conn.socket.settimeout(30.0)
-            
-            # Read 6-byte header
-            header = b''
-            while len(header) < 6:
-                chunk = conn.socket.recv(6 - len(header))
-                if not chunk:
-                    return b''
-                header += chunk
-            
-            pdu_length = struct.unpack('!I', header[2:6])[0]
-            
-            # Read body
-            body = b''
-            while len(body) < pdu_length:
-                chunk = conn.socket.recv(min(65536, pdu_length - len(body)))
-                if not chunk:
-                    break
-                body += chunk
-            
-            return header + body
-            
-        except socket.timeout:
-            return b''
-        except Exception:
-            return b''
+        """Receive one bounded PDU through the shared DUL framing primitive."""
+        from .dul import read_dul_pdu
+        deadline = getattr(conn, '_wf_deadline', None)
+        timeout = self.PDU_READ_TIMEOUT
+        if deadline is not None:
+            timeout = min(timeout, max(0, deadline - time.monotonic()))
+        return read_dul_pdu(
+            conn.socket,
+            timeout=timeout,
+            max_body_length=self.PDU_MAX_BODY_LENGTH)
+
+    def _send_response(self, conn: Connection, response: bytes) -> None:
+        """Send a local response and apply its DUL state transition."""
+        conn.send(response)
+        if response:
+            self._update_state_for_sent_pdu(conn, response[0])
+
+    def _update_state_for_sent_pdu(self, conn: Connection,
+                                   pdu_type: int) -> None:
+        if pdu_type == PDU_ASSOCIATE_AC:
+            self.transition_to(conn, ConnectionState.ASSOCIATED)
+        elif pdu_type in (PDU_ASSOCIATE_RJ, PDU_RELEASE_RP, PDU_ABORT):
+            self.transition_to(conn, ConnectionState.CLOSED)
     
     def _update_state_for_pdu(self, conn: Connection, pdu_type: int, pdu_bytes: bytes):
         """Update state machine based on PDU."""
@@ -430,7 +430,7 @@ class RawSCP:
             try:
                 result = hook(conn)
                 if result is not None:
-                    conn.send(result)
+                    self._send_response(conn, result)
             except Exception as e:
                 print(f"[RawSCP] State hook error: {e}")
     

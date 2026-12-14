@@ -13,12 +13,14 @@ authentication surface was being probed with a sub-item a conformant peer
 would reject on framing.
 """
 import struct
+import subprocess
+import sys
 
 import pytest
 
 pytest.importorskip("pynetdicom")
 
-from scapy.packet import raw  # noqa: E402
+from scapy.compat import raw  # noqa: E402
 
 import c_scare.scapy_dicom as sd  # noqa: E402
 from c_scare.element import Dataset, Element  # noqa: E402
@@ -29,11 +31,151 @@ from c_scare.scapy_dicom import (  # noqa: E402
 )
 
 
+def test_import_does_not_replace_scapy_ipv6_routes():
+    code = """
+from scapy.config import conf
+from scapy.route6 import Route6
+route = Route6()
+conf.route6 = route
+import c_scare.scapy_dicom
+raise SystemExit(0 if conf.route6 is route else 1)
+"""
+    completed = subprocess.run(
+        [sys.executable, '-c', code], capture_output=True, text=True)
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_stream_transport_lives_outside_packet_layer():
+    from c_scare import dul
+
+    assert dul.DICOMSocket.__module__ == 'c_scare.dul'
+    for name in (
+            'DICOMSocket', 'read_dul_pdu', 'DULPDUTooLarge',
+            'PDU_HEADER_LEN', 'DEFAULT_MAX_PDU_BODY_LENGTH'):
+        assert name not in sd.__dict__
+    assert not hasattr(sd, '__all__')
+
+
+def test_packet_layer_loads_outside_cscare_package():
+    code = f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location(
+    'standalone_scapy_dicom', {sd.__file__!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+packet = bytes(module.DICOM() / module.A_ABORT())
+raise SystemExit(0 if packet[0] == 7 else 1)
+"""
+    completed = subprocess.run(
+        [sys.executable, '-c', code], capture_output=True, text=True)
+
+    assert completed.returncode == 0, completed.stderr
+
+
 def _roundtrip(data, pynetdicom_cls):
     """Decode with pynetdicom and re-encode; returns the re-encoded bytes."""
     item = pynetdicom_cls()
     item.decode(data)
     return item.encode()
+
+
+@pytest.mark.parametrize('name', [
+    'C_ECHO_RQ', 'C_ECHO_RSP', 'C_STORE_RQ', 'C_STORE_RSP',
+    'C_FIND_RQ', 'C_FIND_RSP', 'C_GET_RQ', 'C_GET_RSP',
+    'C_MOVE_RQ', 'C_MOVE_RSP', 'N_GET_RQ', 'N_GET_RSP',
+])
+def test_dimse_command_dissection_is_symmetric(name):
+    packet_class = getattr(sd, name)
+    field = 'message_id_responded' if name.endswith('RSP') else 'message_id'
+    packet = packet_class(**{field: 42})
+    encoded = bytes(packet)
+    parsed = packet_class(encoded)
+    assert getattr(parsed, field) == 42
+    assert parsed.command_field == packet.command_field
+    assert bytes(parsed) == encoded
+
+
+def test_ordinary_association_identifies_implementation_but_can_explicitly_omit_it():
+    normal = build_user_information()[sd.DICOMUserInformation].sub_items
+    malformed = build_user_information(
+        implementation_class_uid=None)[sd.DICOMUserInformation].sub_items
+    assert 0x52 in [item.item_type for item in normal]
+    assert 0x52 not in [item.item_type for item in malformed]
+
+
+@pytest.mark.parametrize('command,last,context,message_id', [
+    ('C_STORE_RSP', 0, 1, 42),
+    ('C_ECHO_RSP', 1, 1, 42),
+    ('C_STORE_RSP', 1, 3, 42),
+    ('C_STORE_RSP', 1, 1, 999),
+])
+def test_store_does_not_accept_uncorrelated_or_unfinished_responses(
+        monkeypatch, command, last, context, message_id):
+    from c_scare.client import DICOMSession
+    session = DICOMSession('127.0.0.1', 1, 'REVIEW')
+    session.assoc_established = True
+    session.accepted_contexts = {1: (CT_IMAGE_STORAGE_SOP_CLASS_UID, DEFAULT_TRANSFER_SYNTAX_UID)}
+    monkeypatch.setattr(session, '_get_next_message_id', lambda: 42)
+    monkeypatch.setattr(session, 'send', lambda packet: None)
+    response = DICOM() / sd.P_DATA_TF(pdv_items=[sd.PresentationDataValueItem(
+        context_id=context, is_command=1, is_last=last,
+        data=bytes(getattr(sd, command)(message_id_responded=message_id, status=0)))])
+    responses = iter([response, None])
+    monkeypatch.setattr(session, 'recv', lambda: next(responses))
+    assert session.c_store(b'payload', CT_IMAGE_STORAGE_SOP_CLASS_UID,
+                           '1.2.3', DEFAULT_TRANSFER_SYNTAX_UID) is None
+    assert session.last_error.startswith('protocol:')
+
+
+def test_dimse_accumulation_obeys_configurable_limits(monkeypatch):
+    from c_scare.client import DICOMSession
+    session = DICOMSession('127.0.0.1', 1, 'REVIEW', max_dimse_bytes=3)
+    fragment = DICOM() / sd.P_DATA_TF(pdv_items=[sd.PresentationDataValueItem(
+        context_id=1, is_command=1, is_last=0, data=b'aa')])
+    monkeypatch.setattr(session, 'recv', lambda: fragment)
+    assert session._recv_dimse() == (None, None, None)
+    assert session.last_error == 'limit:dimse_bytes'
+    session._operation_deadline = 0
+    assert session._recv_dimse() == (None, None, None)
+    assert session.last_error == 'limit:operation_deadline'
+
+
+@pytest.mark.parametrize('syntax', [
+    sd.IMPLICIT_VR_LITTLE_ENDIAN_UID, sd.EXPLICIT_VR_LITTLE_ENDIAN_UID,
+])
+def test_session_echo_and_fragmented_store_against_independent_peer(syntax):
+    from pynetdicom import AE, evt
+    from pynetdicom.sop_class import Verification, SecondaryCaptureImageStorage
+    from c_scare.carrier import Carrier
+    from c_scare.client import DICOMSession
+    from c_scare.file import secondary_capture_carrier
+
+    received = []
+
+    def store(event):
+        received.append((str(event.context.transfer_syntax),
+                         event.request.DataSet.getvalue(),
+                         str(event.assoc.requestor.implementation_class_uid)))
+        return 0
+
+    peer = AE(ae_title='REVIEW_SCP')
+    peer.add_supported_context(Verification)
+    peer.add_supported_context(SecondaryCaptureImageStorage, [syntax])
+    server = peer.start_server(('127.0.0.1', 0), block=False,
+                               evt_handlers=[(evt.EVT_C_STORE, store)])
+    carrier = Carrier.from_bytes(secondary_capture_carrier(
+        rows=128, columns=128, transfer_syntax=syntax))
+    try:
+        with DICOMSession('127.0.0.1', server.server_address[1], 'REVIEW_SCP') as session:
+            assert session.associate({str(Verification): [DEFAULT_TRANSFER_SYNTAX_UID],
+                                      carrier.sop_class_uid: [syntax]})
+            assert session.c_echo() == 0
+            assert session.c_store(carrier.dataset, carrier.sop_class_uid,
+                                   carrier.sop_instance_uid, syntax) == 0
+    finally:
+        server.shutdown()
+    assert received == [(syntax, carrier.dataset, sd.IMPLEMENTATION_CLASS_UID)]
 
 
 class TestNegotiationSubItems:
@@ -50,7 +192,8 @@ class TestNegotiationSubItems:
              DICOMVariableItem() / sd.DICOMImplementationClassUID(uid=b'1.2.3.4.5.6.7.8.9'),
              pi.ImplementationClassUIDSubItem),
             ('ImplementationVersionName',
-             DICOMVariableItem() / sd.DICOMImplementationVersionName(name=b'C-SCARE_1'),
+             DICOMVariableItem() / sd.DICOMImplementationVersionName(
+                 implementation_version_name=b'C-SCARE_1'),
              pi.ImplementationVersionNameSubItem),
             ('AsynchronousOperationsWindow',
              DICOMVariableItem() / sd.DICOMAsyncOperationsWindow(

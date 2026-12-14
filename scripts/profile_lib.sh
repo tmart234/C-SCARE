@@ -72,7 +72,7 @@ load_profile() {
     PORT="$(_pf_get '.port')"
     SEEDS_DIR="$(_pf_subst "$(_pf_get '.seeds.dir')")"
     SEEDS_GLOB="$(_pf_get '.seeds.glob' '*')"
-    OUT_DIR="$(_pf_subst "$(_pf_get '.output.dir')")"
+    OUT_DIR="${CAMPAIGN_OUT_DIR:-$(_pf_subst "$(_pf_get '.output.dir')")}"
     STORAGE_DIR="$(_pf_subst "$(_pf_get '.output.storage_dir')")"
     DICT_PATH="$(_pf_subst "$(_pf_get '.dictionary.path')")"
     DICT_GENERATOR="$(_pf_subst "$(_pf_get '.dictionary.generator')")"
@@ -131,13 +131,26 @@ source_afl() {
         : "${AFL_PATH:=__AFL_PATH__}"
         : "${AFLPP_PATH:=__AFLPP_PATH__}"
     else
-        # Fall back to the in-tree submodule builds when the caller has not
-        # exported AFL_PATH / AFLPP_PATH (see scripts/install_afl.sh).
-        if [[ ! -x "${AFL_PATH:-}/afl-fuzz" && -x "${REPO_ROOT}/fuzz/aflnet/afl-fuzz" ]]; then
-            AFL_PATH="${REPO_ROOT}/fuzz/aflnet"
+        local candidate
+        if [[ ! -x "${AFL_PATH:-}/afl-fuzz" ]]; then
+            for candidate in \
+                "${REPO_ROOT}/fuzz/aflnet" \
+                "/home/gilben4/C-SCARE-fresh/fuzz/aflnet"; do
+                if [[ -x "${candidate}/afl-fuzz" ]]; then
+                    AFL_PATH="${candidate}"
+                    break
+                fi
+            done
         fi
-        if [[ ! -x "${AFLPP_PATH:-}/afl-fuzz" && -x "${REPO_ROOT}/fuzz/aflplusplus/afl-fuzz" ]]; then
-            AFLPP_PATH="${REPO_ROOT}/fuzz/aflplusplus"
+        if [[ ! -x "${AFLPP_PATH:-}/afl-fuzz" ]]; then
+            for candidate in \
+                "${REPO_ROOT}/fuzz/aflplusplus" \
+                "/home/gilben4/C-SCARE-fresh/fuzz/aflplusplus"; do
+                if [[ -x "${candidate}/afl-fuzz" ]]; then
+                    AFLPP_PATH="${candidate}"
+                    break
+                fi
+            done
         fi
         if [[ -x "${AFL_PATH:-}/afl-fuzz" && -x "${AFLPP_PATH:-}/afl-fuzz" ]]; then
             export AFL_PATH AFLPP_PATH
@@ -175,10 +188,20 @@ find_binary() {
 # golden test hook that proves the profile-driven argv is byte-identical to the
 # pre-refactor invocation (see scripts/smoke.sh / test).
 afl_exec() {
+    local executable="$1"
+    shift
+    local timeout_args=()
+    if [[ -n "${AFL_TIMEOUT_MS:-}" ]]; then
+        if ! [[ "${AFL_TIMEOUT_MS}" =~ ^[1-9][0-9]*[+]?$ ]]; then
+            echo "[profile_lib] AFL_TIMEOUT_MS must be a positive integer, optionally followed by +" >&2
+            return 2
+        fi
+        timeout_args=(-t "${AFL_TIMEOUT_MS}")
+    fi
     if [[ -n "${CSCARE_PRINT_ARGV:-}" ]]; then
-        printf '%q ' "$@"
+        printf '%q ' "${executable}" "${timeout_args[@]}" "$@"
         printf '\n'
         exit 0
     fi
-    exec "$@"
+    exec "${executable}" "${timeout_args[@]}" "$@"
 }

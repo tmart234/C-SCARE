@@ -8,8 +8,11 @@ concrete monitors for sanitizer output, protocol responses, and process health.
 
 import re
 import signal
+import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
+
+from .transport import is_dimse_store_accepted
 
 __all__ = [
     'MonitorReport',
@@ -35,15 +38,22 @@ def stored_successfully(status: Optional[int]) -> bool:
     The distinction matters because for some payloads storage *is* the
     finding, and a warning status is still storage.
     """
-    if status is None:
-        return False
-    return status == 0x0000 or (status & 0xF000) == 0xB000
+    return is_dimse_store_accepted(status)
 
 
 SIGNAL_NAMES = {
     1: 'SIGHUP', 2: 'SIGINT', 3: 'SIGQUIT', 4: 'SIGILL',
     6: 'SIGABRT', 7: 'SIGBUS', 8: 'SIGFPE', 9: 'SIGKILL',
     11: 'SIGSEGV', 13: 'SIGPIPE', 14: 'SIGALRM', 15: 'SIGTERM',
+}
+
+WINDOWS_EXCEPTION_NAMES = {
+    0xC0000005: 'EXCEPTION_ACCESS_VIOLATION',
+    0xC000001D: 'EXCEPTION_ILLEGAL_INSTRUCTION',
+    0xC0000094: 'EXCEPTION_INT_DIVIDE_BY_ZERO',
+    0xC00000FD: 'EXCEPTION_STACK_OVERFLOW',
+    0xC0000374: 'STATUS_HEAP_CORRUPTION',
+    0xC0000409: 'STATUS_STACK_BUFFER_OVERRUN',
 }
 
 # ASan error pattern: ==PID==ERROR: AddressSanitizer: <error_kind>
@@ -223,11 +233,24 @@ def parse_sanitizer_output(text: str) -> List[SanitizerFinding]:
     return findings
 
 
-def check_exit_code(returncode: int) -> Optional[SanitizerFinding]:
+def check_exit_code(returncode: Optional[int]) -> Optional[SanitizerFinding]:
     """Interpret a process exit code for crash signals."""
     if returncode is None:
         return None
-    if returncode > 128:
+
+    windows_status = returncode & 0xFFFFFFFF
+    windows_name = WINDOWS_EXCEPTION_NAMES.get(windows_status)
+    if windows_name is not None:
+        return SanitizerFinding(
+            sanitizer='crash',
+            error_kind=windows_name,
+            summary=f'Process terminated with {windows_name} '
+                    f'(0x{windows_status:08X})',
+            stack_trace='',
+        )
+
+    max_signal = max(1, getattr(signal, 'NSIG', 65) - 1)
+    if 128 < returncode <= 128 + max_signal:
         sig_num = returncode - 128
         sig_name = SIGNAL_NAMES.get(sig_num, f'signal {sig_num}')
         return SanitizerFinding(
@@ -236,7 +259,7 @@ def check_exit_code(returncode: int) -> Optional[SanitizerFinding]:
             summary=f'Process killed by {sig_name}',
             stack_trace='',
         )
-    if returncode < 0:
+    if -max_signal <= returncode < 0:
         sig_num = -returncode
         sig_name = SIGNAL_NAMES.get(sig_num, f'signal {sig_num}')
         return SanitizerFinding(
@@ -314,6 +337,7 @@ class ProtocolMonitor(BaseMonitor):
     #: the peer *accepts* it, so a successful store is the detection rather
     #: than the absence of one.
     FINDING_ON_STORE = 'store_accepted'
+    FINDING_ON_ASSOCIATE = 'association_accepted'
 
     def __init__(self):
         self._response: Optional[bytes] = None
@@ -357,6 +381,15 @@ class ProtocolMonitor(BaseMonitor):
                 detected=False,
                 description='Dry run — payload written to disk, not sent',
             )
+        if self._error and self._error.startswith('error:'):
+            return MonitorReport(False, 'execution:tool_error', self._error,
+                                 self._error)
+        if self._error and self._error.startswith('limit:'):
+            return MonitorReport(False, 'execution:limited', self._error,
+                                 self._error)
+        if self._error and self._error.startswith('protocol:'):
+            return MonitorReport(True, self._error, 'Invalid or incomplete peer response',
+                                 self._error)
         if self._error and self._error.startswith('undelivered:'):
             # The payload never reached the target's parser — a rejected
             # association, an unnegotiated SOP class, a missing dependency.
@@ -425,15 +458,31 @@ class ProtocolMonitor(BaseMonitor):
                 finding_type='network:empty_response',
                 description='Server sent empty response',
             )
+        if len(self._response) >= 6:
+            declared = struct.unpack('!I', self._response[2:6])[0]
+            received = len(self._response) - 6
+            if received < declared:
+                return MonitorReport(
+                    detected=True,
+                    finding_type='protocol:truncated_pdu',
+                    description=(f'Server declared a {declared}-byte PDU body '
+                                 f'but only {received} byte(s) arrived'),
+                    evidence=(f'declared_body={declared}; '
+                              f'received_body={received}'),
+                )
         pdu_type = self._response[0]
-        if pdu_type == self.PDU_ASSOCIATE_AC:
+        if (pdu_type == self.PDU_ASSOCIATE_AC
+            and self._finding_on == self.FINDING_ON_ASSOCIATE):
             return MonitorReport(
                 detected=True,
                 finding_type='protocol:accepted',
-                description='Server accepted association — auth/AE title bypass?',
+                description='Server accepted an association the test explicitly expected to reject',
                 evidence=f'PDU type: 0x{pdu_type:02x} (A-ASSOCIATE-AC)',
             )
-        if pdu_type not in self.NORMAL_ASSOCIATION_RESPONSES:
+        normal = self.NORMAL_ASSOCIATION_RESPONSES
+        if self._error == 'sequence_response':
+            normal = normal + (self.PDU_DATA_TF, self.PDU_RELEASE_RQ, self.PDU_RELEASE_RP)
+        if pdu_type not in normal:
             return MonitorReport(
                 detected=True,
                 finding_type=f'protocol:unexpected_pdu_0x{pdu_type:02x}',
@@ -567,4 +616,5 @@ class PipelineMonitor(BaseMonitor):
             )
         return MonitorReport(
             detected=False,
+            finding_type='retrieve:unavailable',
             description=f'Round trip inconclusive: {verdict.detail}')

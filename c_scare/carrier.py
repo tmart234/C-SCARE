@@ -52,7 +52,7 @@ import struct
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .element import Element, encode_vr_length, pad_to_even
+from .element import Element, VR, encode_vr_length, pad_to_even
 
 __all__ = [
     'Carrier',
@@ -105,10 +105,7 @@ TAG_PIXEL_DATA = 0x7FE00010
 # 4-byte length (PS3.5 Section 7.1.2). Kept as bytes because the scanner reads
 # the wire, and a carrier is allowed to hold a VR that is not in this list --
 # or not a VR at all.
-_LONG_FORM_VRS = frozenset({
-    b'OB', b'OD', b'OF', b'OL', b'OV', b'OW', b'SQ',
-    b'UC', b'UN', b'UR', b'UT',
-})
+_LONG_FORM_VRS = frozenset(vr.encode('ascii') for vr in VR.LONG_LENGTH)
 
 # Transfer syntaxes whose Data Set is not a plain element stream. The carrier
 # still delivers them byte-for-byte; it just cannot splice inside one.
@@ -712,7 +709,8 @@ class CarrierEdit:
         existing_vr = self.carrier.vr_of(tag)
         effective_vr = existing_vr or vr
         elem = Element.raw(tag, effective_vr,
-                           _encode_value_bytes(value, effective_vr),
+                           _encode_value_bytes(value, effective_vr,
+                                               self.carrier.little_endian),
                            length=declared_length)
         encoded = elem.encode(implicit_vr=self.carrier.implicit_vr,
                               little_endian=self.carrier.little_endian)
@@ -985,7 +983,7 @@ def empty_basic_offset_table(little_endian: bool = True) -> bytes:
     return (struct.pack(tag_fmt, 0xFFFE, 0xE000) + struct.pack(len_fmt, 0))
 
 
-def _encode_value_bytes(value, vr: str) -> bytes:
+def _encode_value_bytes(value, vr: str, little_endian: bool = True) -> bytes:
     """Turn a Python value into value bytes for ``vr``, padded, never checked."""
     if isinstance(value, bytes):
         raw = value
@@ -1001,14 +999,14 @@ def _encode_value_bytes(value, vr: str) -> bytes:
     elif value is None:
         raw = b''
     else:
-        raw = str(value).encode('ascii', errors='replace')
+        raw = Element((0, 0), vr, value)._encode_value(little_endian=little_endian)
     return pad_to_even(raw, vr)
 
 
 def merge_dataset(edit: CarrierEdit, blob: bytes, *, implicit_vr: bool,
                   little_endian: bool, label: str = 'merge',
                   skip: Optional[Callable[['CarrierElement', bytes], bool]]
-                  = None) -> Tuple[int, int, int]:
+                  = None, preserve_order: bool = False) -> Tuple[int, int, int]:
     """Fold a whole attack Data Set into a carrier, element by element.
 
     ``skip`` is asked about each element before it is spliced; returning True
@@ -1026,14 +1024,27 @@ def merge_dataset(edit: CarrierEdit, blob: bytes, *, implicit_vr: bool,
     elements, tail = scan_dataset(blob, implicit_vr, little_endian)
     merged = 0
     skipped = 0
+    encoded_elements = []
     for elem in elements:
         value = blob[elem.value_start:elem.end]
         if skip is not None and skip(elem, value):
             skipped += 1
             continue
-        edit.merge_element(elem, value, from_implicit=implicit_vr,
-                           from_little=little_endian, label=label)
+        encoded = transcode_element_header(
+            elem, value, from_implicit=implicit_vr, from_little=little_endian,
+            to_implicit=edit.carrier.implicit_vr,
+            to_little=edit.carrier.little_endian)
+        encoded_elements.append((elem.tag, encoded))
         merged += 1
+    grouped: Dict[int, bytes] = {}
+    for tag, encoded in encoded_elements:
+        grouped[tag] = grouped.get(tag, b'') + encoded
+    if preserve_order and grouped:
+        anchor = min(grouped)
+        grouped = {tag: b'' for tag in grouped}
+        grouped[anchor] = b''.join(encoded for _tag, encoded in encoded_elements)
+    for tag, encoded in grouped.items():
+        edit.set_raw_element(tag, encoded, label)
     remainder = blob[tail:]
     if remainder:
         edit.append_raw(remainder, f'{label}_tail')

@@ -10,7 +10,7 @@ delivery path inherits them:
 
 * **PDU framing.** A DICOM peer speaks PDUs, not TCP segments. A single
   ``recv()`` may return a fragment of one PDU or several aggregated PDUs, so
-  responses are framed with :func:`~c_scare.scapy_dicom.read_dul_pdu` — the
+    responses are framed with :func:`~c_scare.dul.read_dul_pdu` — the
   same primitive ``DICOMSocket`` and ``server.RawSCP`` use.
 * **Teardown.** Closing an associated socket outright makes the peer's DUL
   provider log a protocol error and can get the source address blocklisted.
@@ -20,6 +20,8 @@ delivery path inherits them:
 import socket
 import time
 from typing import List, NamedTuple, Optional, Sequence, Tuple
+
+from .transport import DIMSE_STORE_REASONS, StoreOutcome
 
 __all__ = [
     'CStoreOutcome',
@@ -48,43 +50,28 @@ CSTORE_NO_STATUS = 'no_status'       # object sent, no C-STORE-RSP came back
 #: Refused/reset/timeout are on the target side here for the same reason the
 #: raw-PDU path treats them that way: against a target that answered the
 #: opening smoke test, they are how a process that has died presents.
-CSTORE_REASONS = {
-    'unavailable': False,          # client.ASSOC_UNAVAILABLE
-    'rejected': False,             # client.ASSOC_REJECTED
-    CSTORE_NO_CONTEXT: False,
-    'unreachable': False,          # client.ASSOC_UNREACHABLE
-    'refused': True,               # client.ASSOC_REFUSED
-    'reset': True,                 # client.ASSOC_RESET
-    'timeout': True,               # client.ASSOC_TIMEOUT
-    CSTORE_NO_STATUS: True,
-}
+CSTORE_REASONS = DIMSE_STORE_REASONS
 
 
 class CStoreOutcome(NamedTuple):
-    """What one C-STORE attempt actually did.
+    """Deprecated two-argument constructor for the canonical store outcome.
 
-    ``status`` is the DIMSE status when the exchange completed and ``None``
-    otherwise; ``reason`` says why not, and is ``None`` on success. They are
-    separate fields because "the target rejected my object", "the target
-    stopped answering" and "I never reached the target" used to be the same
-    value, which let a run that delivered nothing look like a run that found
-    nothing.
+    Existing callers may continue using ``CStoreOutcome(status, reason)``;
+    new code should use :class:`c_scare.transport.StoreOutcome`.
     """
     status: Optional[int]
     reason: Optional[str]
 
+    def to_store_outcome(self) -> StoreOutcome:
+        return StoreOutcome.from_dimse(self.status, self.reason)
+
+    @property
+    def accepted(self) -> bool:
+        return self.to_store_outcome().accepted
+
     @property
     def delivered(self) -> bool:
-        """True when the payload reached the target's parser.
-
-        A DIMSE status means it certainly did. A dropped or silent connection
-        means it very likely did and the target is the reason it stopped -
-        which is a finding, not a delivery problem. Everything else means it
-        did not.
-        """
-        if self.status is not None:
-            return True
-        return CSTORE_REASONS.get(str(self.reason).split(':')[0], False)
+        return self.to_store_outcome().delivered
 
 
 def _read_response(sock: socket.socket, timeout: float) -> Optional[bytes]:
@@ -100,7 +87,7 @@ def _read_response(sock: socket.socket, timeout: float) -> Optional[bytes]:
     ``None`` here rather than reporting an empty response the peer never sent.
     """
     try:
-        from .scapy_dicom import read_dul_pdu
+        from .dul import DULPDUTooLarge, read_dul_pdu
     except ImportError:
         # Scapy is unavailable; fall back to an unframed read. This keeps the
         # black-box paths working without scapy, at the cost of the PDU
@@ -109,7 +96,13 @@ def _read_response(sock: socket.socket, timeout: float) -> Optional[bytes]:
             return sock.recv(65536) or None
         except socket.timeout:
             return None
-    return read_dul_pdu(sock, timeout=timeout) or None
+    try:
+        return read_dul_pdu(sock, timeout=timeout) or None
+    except DULPDUTooLarge as exc:
+        # The declared length itself is useful protocol evidence. The caller
+        # closes the connection immediately, so unread body bytes cannot
+        # desynchronise a later read.
+        return exc.header
 
 
 def _abort_and_close(sock: socket.socket) -> None:
@@ -123,7 +116,7 @@ def _abort_and_close(sock: socket.socket) -> None:
     produce.
     """
     try:
-        from scapy.packet import raw
+        from scapy.compat import raw
 
         from .scapy_dicom import DICOM, A_ABORT
         sock.sendall(raw(DICOM() / A_ABORT(source=0, reason_diag=0)))
@@ -191,11 +184,11 @@ def send_cstore_outcome(target: Tuple[str, int],
                         payload: bytes,
                         sop_class_uid: str,
                         sop_instance_uid: str = '1.2.3.4.5',
-                        transfer_syntax: str = None,
+                        transfer_syntax: Optional[str] = None,
                         timeout: float = 5.0,
                         user_identity=None,
                         called_ae: str = 'TARGET',
-                        calling_ae: str = 'ATTACKER') -> CStoreOutcome:
+                        calling_ae: str = 'ATTACKER') -> StoreOutcome:
     """Perform a DICOM C-STORE, reporting both the status and why there isn't
     one. Requires Scapy and scapy_dicom.
 
@@ -224,46 +217,66 @@ def send_cstore_outcome(target: Tuple[str, int],
         from .client import DICOMSession, associate_failure_reason
         from .scapy_dicom import DEFAULT_TRANSFER_SYNTAX_UID
     except ImportError as exc:
-        return CStoreOutcome(None, f'unavailable:{exc.name or "scapy"}')
+        return StoreOutcome.from_dimse(
+            None, f'unavailable:{exc.name or "scapy"}')
 
     ts = transfer_syntax or DEFAULT_TRANSFER_SYNTAX_UID
-    try:
-        with DICOMSession(target[0], target[1], called_ae, calling_ae) as sock:
-            if not sock.associate({sop_class_uid: [ts]},
-                                  user_identity=user_identity):
-                return CStoreOutcome(None, associate_failure_reason(sock))
+    session = None
 
-            # c_store() returns None for "no presentation context was
-            # accepted" and for "no C-STORE-RSP came back", which are a
-            # negotiation outcome and a possible crash respectively. The
-            # accepted-context table settles which one this was before the
-            # information is lost.
-            status = sock.c_store(payload, sop_class_uid, sop_instance_uid, ts)
-            if status is not None:
-                return CStoreOutcome(status, None)
-            negotiated = any(
-                abs_syntax == sop_class_uid and ts_syntax == ts
-                for abs_syntax, ts_syntax in sock.accepted_contexts.values())
-            return CStoreOutcome(
-                None, CSTORE_NO_STATUS if negotiated else CSTORE_NO_CONTEXT)
+    def payload_sent():
+        return getattr(session, 'dataset_bytes_sent', 0) > 0
+
+    try:
+        session = DICOMSession(
+            target[0], target[1], called_ae, calling_ae,
+            read_timeout=timeout)
+        if not session.associate({sop_class_uid: [ts]},
+                                 user_identity=user_identity):
+            return StoreOutcome.from_dimse(
+                None, associate_failure_reason(session), reached_parser=False)
+
+        # c_store() returns None for "no presentation context was accepted"
+        # and for "no C-STORE-RSP came back". The accepted-context table
+        # distinguishes the negotiation outcome from a possible crash.
+        status = session.c_store(payload, sop_class_uid, sop_instance_uid, ts)
+        if status is not None:
+            return StoreOutcome.from_dimse(status)
+        negotiated = any(
+            abs_syntax == sop_class_uid and ts_syntax == ts
+            for abs_syntax, ts_syntax in session.accepted_contexts.values())
+        return StoreOutcome.from_dimse(
+            None, (getattr(session, 'last_error', None) or CSTORE_NO_STATUS)
+            if negotiated else CSTORE_NO_CONTEXT, reached_parser=payload_sent())
     except ConnectionRefusedError:
-        return CStoreOutcome(None, 'refused')
+        return StoreOutcome.from_dimse(None, 'refused', reached_parser=payload_sent())
     except ConnectionResetError:
-        return CStoreOutcome(None, 'reset')
+        return StoreOutcome.from_dimse(None, 'reset', reached_parser=payload_sent())
     except socket.timeout:
-        return CStoreOutcome(None, 'timeout')
+        return StoreOutcome.from_dimse(None, 'timeout', reached_parser=payload_sent())
     except Exception as exc:
         # Anything left is a fault in this tool or an unmodelled transport
         # error. Naming the type keeps it triageable instead of silently
         # becoming an absent response.
-        return CStoreOutcome(None, f'error:{type(exc).__name__}')
+        return StoreOutcome.from_dimse(None, f'error:{type(exc).__name__}')
+    finally:
+        if session is not None:
+            try:
+                if getattr(session, 'assoc_established', False):
+                    session.release()
+            except Exception:
+                pass
+            finally:
+                try:
+                    session.close()
+                except Exception:
+                    pass
 
 
 def send_cstore(target: Tuple[str, int],
                 payload: bytes,
                 sop_class_uid: str,
                 sop_instance_uid: str = '1.2.3.4.5',
-                transfer_syntax: str = None,
+                transfer_syntax: Optional[str] = None,
                 timeout: float = 5.0,
                 user_identity=None,
                 called_ae: str = 'TARGET',

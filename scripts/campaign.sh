@@ -85,6 +85,8 @@ fi
 if [[ -n "${CAMPAIGN_OUT_DIR:-}" ]]; then
     OUT_DIR="${CAMPAIGN_OUT_DIR}"
 fi
+export CAMPAIGN_OUT_DIR="${OUT_DIR}"
+export AFL_TIMEOUT_MS="${AFL_TIMEOUT_MS:-}"
 
 # Convert to seconds in floating-point-aware way (awk, not bash arith).
 CAMPAIGN_SECS=$(awk -v h="${CAMPAIGN_HOURS}" 'BEGIN{printf "%d", h*3600}')
@@ -238,12 +240,11 @@ launch_parallel_aflpp() {
         (
             export AFL_TMPDIR="${tmp_dir}"
             export TMPDIR="${tmp_dir}"
-            exec "${AFLPP_PATH}/afl-fuzz" \
+            afl_exec "${AFLPP_PATH}/afl-fuzz" \
                 "${mode}" "${name}" \
                 -i "${input_arg}" \
                 -o "${OUT_DIR}" \
                 ${DICT_PATH:+-x "${DICT_PATH}"} \
-                ${AFL_TIMEOUT_MS:+-t "${AFL_TIMEOUT_MS}"} \
                 -m none \
                 -- "${BIN_PATH}" "${ARGV[@]}"
         ) >"${log_file}" 2>&1 &
@@ -311,13 +312,10 @@ trap 'STOP_REASON=killed; exit 130' INT TERM
 # Locate the fuzzer_stats file(s) (AFL++ uses default/ or worker dirs;
 # AFLNet uses root).
 find_stats_files() {
+    local fuzz_out
     for fuzz_out in \
-        "${REPO_ROOT}/fuzz/out/${TARGET}/default/fuzzer_stats" \
-        "${REPO_ROOT}/fuzz/out/${TARGET}/fuzzer_stats" \
-        "${OUT_DIR}/default/fuzzer_stats" \
         "${OUT_DIR}/fuzzer_stats" \
-        "${OUT_DIR}"/*/fuzzer_stats \
-        "${REPO_ROOT}/fuzz/out/${TARGET}"/*/fuzzer_stats; do
+        "${OUT_DIR}"/*/fuzzer_stats; do
         [[ -f "${fuzz_out}" ]] && echo "${fuzz_out}"
     done
 }
@@ -326,7 +324,8 @@ sum_stats_field() {
     local field="$1"
     shift
     awk -F': *' -v field="${field}" '
-        $1 == field {sum += $2 + 0}
+        {key = $1; sub(/[[:space:]]+$/, "", key)}
+        key == field {sum += $2 + 0}
         END {printf "%.2f", sum + 0}
     ' "$@"
 }
@@ -335,7 +334,8 @@ max_stats_field() {
     local field="$1"
     shift
     awk -F': *' -v field="${field}" '
-        $1 == field {if (!seen || $2 + 0 > max) max = $2 + 0; seen = 1}
+        {key = $1; sub(/[[:space:]]+$/, "", key)}
+        key == field {if (!seen || $2 + 0 > max) max = $2 + 0; seen = 1}
         END {if (seen) printf "%.0f", max; else printf ""}
     ' "$@"
 }

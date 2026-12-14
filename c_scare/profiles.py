@@ -38,9 +38,19 @@ __all__ = [
 # to substitute (the harness/campaign use the declared port; Python triage uses
 # a freshly allocated port). ``{{REPO_ROOT}}`` is expanded at load time.
 _RUNTIME_TOKENS = ('{{PORT}}', '{{WORKDIR}}', '{{CONFIG}}',
-                   '{{STORAGE}}', '{{SENDFILE}}')
+                   '{{STORAGE}}', '{{SENDFILE}}', '{{CALLING_AE}}',
+                   '{{CALLED_AE}}')
 
 _UID_RE = re.compile(r'^\d+(\.\d+)+$')
+_TOKEN_RE = re.compile(r'{{[A-Z_]+}}')
+_ENGINES = {'aflpp', 'aflnet'}
+_KINDS = {'file', 'net-scp', 'scu'}
+_INPUT_MODES = {'file', 'network', 'stdin-desock'}
+_TRIAGE_MODES = {'file-arg', 'net-replay'}
+_SHUTDOWN_SIGNALS = {
+    'SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGILL', 'SIGABRT', 'SIGBUS',
+    'SIGFPE', 'SIGKILL', 'SIGSEGV', 'SIGPIPE', 'SIGALRM', 'SIGTERM',
+}
 
 
 def _repo_root() -> str:
@@ -88,7 +98,7 @@ def resolve_pydicom_uid(value: Optional[str]):
 
 
 def subst(value, repo=None, port=None, workdir=None, config=None,
-          storage=None, sendfile=None):
+          storage=None, sendfile=None, calling_ae=None, called_ae=None):
     """Expand placeholder tokens in a string (non-strings pass through)."""
     if not isinstance(value, str):
         return value
@@ -99,6 +109,8 @@ def subst(value, repo=None, port=None, workdir=None, config=None,
         '{{CONFIG}}': config or '',
         '{{STORAGE}}': storage or '',
         '{{SENDFILE}}': sendfile or '',
+        '{{CALLING_AE}}': calling_ae or '',
+        '{{CALLED_AE}}': called_ae or '',
     }
     for tok, rep in repls.items():
         value = value.replace(tok, rep)
@@ -152,6 +164,7 @@ class Profile:
     # Crash-triage behavior (drives greybox._replay_net).
     triage_mode: str = 'file-arg'                # 'file-arg' | 'net-replay'
     triage_server_argv: List[str] = field(default_factory=list)
+    triage_support_files: List[dict] = field(default_factory=list)
     port_wait_s: float = 5.0
     shutdown_signal: str = 'SIGINT'
     # SCU-only desocket shim hints (consumed by fuzz_scu.sh).
@@ -177,6 +190,143 @@ def _flows_from_raw(raw_flows, calling_ae) -> List[Flow]:
     return flows
 
 
+def _validate_profile(stem: str, raw: dict, repo: str) -> None:
+    """Validate profile structure before resolving or coercing any values."""
+    required = ('schema', 'name', 'engine', 'kind', 'harness',
+                'binary', 'build_subdir')
+    missing = [key for key in required if raw.get(key) in (None, '')]
+    if missing:
+        raise ValueError(
+            f'profile {stem!r} missing required field(s): {", ".join(missing)}')
+    if raw['schema'] != 1:
+        raise ValueError(f'profile {stem!r} has unsupported schema {raw["schema"]!r}')
+    if raw['engine'] not in _ENGINES:
+        raise ValueError(f'profile {stem!r} has invalid engine {raw["engine"]!r}')
+    if raw['kind'] not in _KINDS:
+        raise ValueError(f'profile {stem!r} has invalid kind {raw["kind"]!r}')
+
+    expected_engine = {'file': 'aflpp', 'net-scp': 'aflnet', 'scu': 'aflpp'}
+    if raw['engine'] != expected_engine[raw['kind']]:
+        raise ValueError(
+            f'profile {stem!r} kind {raw["kind"]!r} requires engine '
+            f'{expected_engine[raw["kind"]]!r}')
+
+    harness = raw['harness']
+    if (not isinstance(harness, str) or not harness.endswith('.sh')
+            or os.path.basename(harness) != harness):
+        raise ValueError(
+            f'profile {stem!r} harness must be a scripts/ basename ending .sh')
+
+    input_mode = (raw.get('input') or {}).get('mode', 'file')
+    triage_mode = (raw.get('triage') or {}).get('mode', 'file-arg')
+    if input_mode not in _INPUT_MODES:
+        raise ValueError(f'profile {stem!r} has invalid input mode {input_mode!r}')
+    if triage_mode not in _TRIAGE_MODES:
+        raise ValueError(f'profile {stem!r} has invalid triage mode {triage_mode!r}')
+    expected_modes = {
+        'file': ('file', 'file-arg'),
+        'net-scp': ('network', 'net-replay'),
+        'scu': ('stdin-desock', 'file-arg'),
+    }
+    if (input_mode, triage_mode) != expected_modes[raw['kind']]:
+        raise ValueError(
+            f'profile {stem!r} kind {raw["kind"]!r} requires input/triage '
+            f'modes {expected_modes[raw["kind"]]!r}')
+
+    argv = raw.get('argv') or []
+    if not isinstance(argv, list) or not argv or not all(
+            isinstance(token, str) and token for token in argv):
+        raise ValueError(f'profile {stem!r} argv must be a non-empty string list')
+    known_tokens = set(_RUNTIME_TOKENS) | {'{{REPO_ROOT}}'}
+    for token in argv + list((raw.get('triage') or {}).get('server_argv') or []):
+        unknown = set(_TOKEN_RE.findall(token)) - known_tokens
+        if unknown:
+            raise ValueError(
+                f'profile {stem!r} uses unknown token(s): '
+                f'{", ".join(sorted(unknown))}')
+
+    wait_s = (raw.get('readiness') or {}).get('port_wait_s', 5.0)
+    if not isinstance(wait_s, (int, float)) or wait_s <= 0:
+        raise ValueError(f'profile {stem!r} port_wait_s must be positive')
+    shutdown = (raw.get('shutdown') or {}).get('signal', 'SIGINT')
+    if shutdown not in _SHUTDOWN_SIGNALS:
+        raise ValueError(f'profile {stem!r} has invalid shutdown signal {shutdown!r}')
+
+    if raw['kind'] != 'net-scp':
+        if raw.get('port') is not None:
+            raise ValueError(f'profile {stem!r} non-network target must not set port')
+        return
+
+    port = raw.get('port')
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ValueError(f'profile {stem!r} port must be in 1..65535')
+    association = raw.get('association') or {}
+    for key in ('calling_ae', 'called_ae'):
+        value = association.get(key)
+        if (not isinstance(value, str) or not value
+                or len(value.encode('ascii', 'ignore')) != len(value)
+                or len(value) > 16):
+            raise ValueError(
+                f'profile {stem!r} association.{key} must be 1..16 ASCII chars')
+    max_pdu = association.get('max_pdu_length', 16384)
+    if (not isinstance(max_pdu, int) or isinstance(max_pdu, bool)
+            or not 0 <= max_pdu <= 0xFFFFFFFF):
+        raise ValueError(
+            f'profile {stem!r} association.max_pdu_length is out of range')
+
+    flows = raw.get('flows')
+    if not isinstance(flows, list) or not flows:
+        raise ValueError(f'profile {stem!r} network target requires flows')
+    flow_names = set()
+    for index, flow in enumerate(flows):
+        if not isinstance(flow, dict):
+            raise ValueError(f'profile {stem!r} flow {index} must be a mapping')
+        missing_flow = [key for key in ('name', 'dimse', 'abstract_syntax')
+                        if not flow.get(key)]
+        if missing_flow:
+            raise ValueError(
+                f'profile {stem!r} flow {index} missing '
+                f'{", ".join(missing_flow)}')
+        if flow['name'] in flow_names:
+            raise ValueError(
+                f'profile {stem!r} has duplicate flow name {flow["name"]!r}')
+        flow_names.add(flow['name'])
+        syntaxes = flow.get('transfer_syntaxes') or []
+        if not isinstance(syntaxes, list) or not syntaxes:
+            raise ValueError(
+                f'profile {stem!r} flow {flow["name"]!r} requires '
+                'transfer_syntaxes')
+
+    triage = raw.get('triage') or {}
+    server_argv = triage.get('server_argv')
+    if (not isinstance(server_argv, list) or not server_argv
+            or not all(isinstance(token, str) and token for token in server_argv)):
+        raise ValueError(
+            f'profile {stem!r} net-replay server_argv must be a string list')
+
+    support_files = triage.get('support_files') or []
+    if not isinstance(support_files, list):
+        raise ValueError(f'profile {stem!r} support_files must be a list')
+    for index, entry in enumerate(support_files):
+        if (not isinstance(entry, dict) or not entry.get('template')
+                or not entry.get('output')
+                or os.path.basename(entry['output']) != entry['output']):
+            raise ValueError(
+                f'profile {stem!r} support_files[{index}] requires template '
+                'and basename output')
+
+    if not any('{{PORT}}' in token for token in server_argv):
+        template = (raw.get('config') or {}).get('template')
+        template_path = subst(template, repo=repo)
+        if not template_path or not os.path.isfile(template_path):
+            raise ValueError(
+                f'profile {stem!r} dynamic port requires config.template')
+        with open(template_path) as handle:
+            if '{{PORT}}' not in handle.read():
+                raise ValueError(
+                    f'profile {stem!r} config.template must contain {{PORT}}')
+
+
 def load_profile(name: str, repo: Optional[str] = None) -> Profile:
     """Load and validate ``fuzz/targets/<name>.yaml``.
 
@@ -190,11 +340,16 @@ def load_profile(name: str, repo: Optional[str] = None) -> Profile:
     with open(path) as fh:
         raw = yaml.safe_load(fh) or {}
 
+    if not isinstance(raw, dict):
+        raise ValueError(f'profile {name!r} root must be a mapping')
+
     stem = os.path.splitext(os.path.basename(path))[0]
     declared = raw.get('name', stem)
     if declared != stem:
         raise ValueError(
             f'profile name {declared!r} does not match filename {stem!r}')
+
+    _validate_profile(stem, raw, repo)
 
     def _s(value):
         return subst(value, repo=repo)
@@ -212,9 +367,6 @@ def load_profile(name: str, repo: Optional[str] = None) -> Profile:
     shutdown = raw.get('shutdown') or {}
 
     calling_ae = assoc.get('calling_ae')
-
-    if 'engine' not in raw or 'kind' not in raw or 'harness' not in raw:
-        raise ValueError(f'profile {stem!r} missing required engine/kind/harness')
 
     return Profile(
         name=stem,
@@ -248,6 +400,10 @@ def load_profile(name: str, repo: Optional[str] = None) -> Profile:
         file_transfer_syntaxes=list(file_seeds.get('transfer_syntaxes') or []),
         triage_mode=triage.get('mode', 'file-arg'),
         triage_server_argv=list(triage.get('server_argv') or []),
+        triage_support_files=[
+            {'template': _s(item['template']), 'output': item['output']}
+            for item in (triage.get('support_files') or [])
+        ],
         port_wait_s=float(readiness.get('port_wait_s', 5.0)),
         shutdown_signal=shutdown.get('signal', 'SIGINT'),
         desock=raw.get('desock'),

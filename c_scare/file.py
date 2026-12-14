@@ -50,7 +50,117 @@ from .element import Element, Dataset, Tag, hexdump
 __all__ = [
     'DicomFile',
     'FileMetaInformation',
+    'PART10_PREAMBLE_LEN',
+    'DICM_PREFIX',
+    'FILE_META_VERSION',
+    'IMPLEMENTATION_CLASS_UID',
+    'EXPLICIT_VR_LE_UID',
+    'CARRIER_UID_ROOT',
+    'standard_file_meta',
+    'part10_file',
+    'secondary_capture_carrier',
+    'minimal_dataset',
 ]
+
+PART10_PREAMBLE_LEN = 128
+DICM_PREFIX = b'DICM'
+FILE_META_VERSION = b'\x00\x01'
+IMPLEMENTATION_CLASS_UID = '1.2.3.4.5.6.7.8.9'
+EXPLICIT_VR_LE_UID = '1.2.840.10008.1.2.1'
+CARRIER_UID_ROOT = '1.2.826.0.1.3680043.10.1337'
+SECONDARY_CAPTURE_SOP_CLASS_UID = '1.2.840.10008.5.1.4.1.1.7'
+
+
+def standard_file_meta(sop_class_uid: str = SECONDARY_CAPTURE_SOP_CLASS_UID,
+                       sop_instance_uid: str = '1.2.3.4.5',
+                       transfer_syntax: str = EXPLICIT_VR_LE_UID
+                       ) -> List[Element]:
+    """Return mandatory File Meta elements without deduplicating tags."""
+    return [
+        Element(0x0002, 0x0001, 'OB', FILE_META_VERSION),
+        Element(0x0002, 0x0002, 'UI', sop_class_uid),
+        Element(0x0002, 0x0003, 'UI', sop_instance_uid),
+        Element(0x0002, 0x0010, 'UI', transfer_syntax),
+        Element(0x0002, 0x0012, 'UI', IMPLEMENTATION_CLASS_UID),
+    ]
+
+
+def part10_file(meta_elements: List[Element], dataset: bytes = b'',
+                preamble: bytes = b'\x00' * PART10_PREAMBLE_LEN,
+                group_length: Optional[int] = None) -> bytes:
+    """Build Part-10 bytes while preserving malformed/duplicate meta items."""
+    body = b''.join(element.encode(
+        implicit_vr=False, little_endian=True) for element in meta_elements)
+    declared = len(body) if group_length is None else group_length
+    header = Element(0x0002, 0x0000, 'UL', declared).encode(
+        implicit_vr=False, little_endian=True)
+    return (preamble[:PART10_PREAMBLE_LEN].ljust(
+        PART10_PREAMBLE_LEN, b'\x00') + DICM_PREFIX + header + body + dataset)
+
+
+def secondary_capture_carrier(rows: int = 16, columns: int = 16,
+                              sop_instance_uid: Optional[str] = None,
+                              transfer_syntax: str = EXPLICIT_VR_LE_UID
+                              ) -> bytes:
+    """Build a complete Secondary Capture object suitable as a carrier."""
+    from pydicom.dataset import Dataset as PydicomDataset, FileMetaDataset
+
+    instance = sop_instance_uid or f'{CARRIER_UID_ROOT}.1.1'
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = SECONDARY_CAPTURE_SOP_CLASS_UID
+    meta.MediaStorageSOPInstanceUID = instance
+    meta.TransferSyntaxUID = transfer_syntax
+    meta.ImplementationClassUID = IMPLEMENTATION_CLASS_UID
+
+    dataset = PydicomDataset()
+    dataset.file_meta = meta
+    dataset.preamble = b'\x00' * PART10_PREAMBLE_LEN
+    dataset.SOPClassUID = SECONDARY_CAPTURE_SOP_CLASS_UID
+    dataset.SOPInstanceUID = instance
+    dataset.SpecificCharacterSet = 'ISO_IR 100'
+    dataset.PatientName = 'Test^Polyglot'
+    dataset.PatientID = 'C-SCARE-0001'
+    dataset.PatientBirthDate = ''
+    dataset.PatientSex = ''
+    dataset.StudyInstanceUID = f'{CARRIER_UID_ROOT}.1'
+    dataset.SeriesInstanceUID = f'{CARRIER_UID_ROOT}.1.2'
+    dataset.StudyDate = '20260101'
+    dataset.StudyTime = '120000'
+    dataset.AccessionNumber = ''
+    dataset.ReferringPhysicianName = ''
+    dataset.StudyID = '1'
+    dataset.SeriesNumber = '1'
+    dataset.InstanceNumber = '1'
+    dataset.Modality = 'OT'
+    dataset.ConversionType = 'WSD'
+    dataset.SamplesPerPixel = 1
+    dataset.PhotometricInterpretation = 'MONOCHROME2'
+    dataset.Rows = rows
+    dataset.Columns = columns
+    dataset.BitsAllocated = 8
+    dataset.BitsStored = 8
+    dataset.HighBit = 7
+    dataset.PixelRepresentation = 0
+    dataset.PixelData = bytes(
+        ((x * 255) // max(columns - 1, 1)
+         + (y * 255) // max(rows - 1, 1)) // 2
+        for y in range(rows) for x in range(columns))
+
+    buffer = BytesIO()
+    pydicom.dcmwrite(buffer, dataset, enforce_file_format=True)
+    return buffer.getvalue()
+
+
+def minimal_dataset() -> bytes:
+    """Return a small conformant Secondary Capture Data Set."""
+    return b''.join(element.encode(
+        implicit_vr=False, little_endian=True) for element in [
+            Element(0x0008, 0x0016, 'UI', SECONDARY_CAPTURE_SOP_CLASS_UID),
+            Element(0x0008, 0x0018, 'UI', '1.2.3.4.5'),
+            Element(0x0008, 0x0060, 'CS', 'OT'),
+            Element(0x0010, 0x0010, 'PN', 'Doe^John'),
+            Element(0x0010, 0x0020, 'LO', '12345'),
+        ])
 
 
 class FileMetaInformation:

@@ -985,11 +985,13 @@ def enumerate_safe_zones(data: bytes) -> List[SafeZone]:
     scan = _scan_dataset(data, start)
     for tag, vr, value_offset, length in scan.elements:
         value = data[value_offset:value_offset + length]
-        content = value.rstrip(b'\x00 ')
-        pad = length - len(content)
+        text_vrs = {'AE', 'AS', 'CS', 'DA', 'DS', 'DT', 'IS', 'LO', 'LT',
+                    'PN', 'SH', 'ST', 'TM', 'UC', 'UI', 'UR', 'UT'}
+        padding = b'\x00' if vr == 'UI' else b' '
+        pad = int(vr in text_vrs and bool(value) and value.endswith(padding))
         if pad:
             zones.append(SafeZone(
-                kind='element_padding', offset=value_offset + len(content),
+                kind='element_padding', offset=value_offset + length - pad,
                 length=pad, usable=pad,
                 note=f'padding slack inside ({tag[0]:04X},{tag[1]:04X}) {vr}; '
                      'the declared length covers it but the value ends before '
@@ -1212,7 +1214,7 @@ class PipelineVerdict:
                                 SURVIVED_ALTERED)
 
 
-def _private_values(data: bytes) -> Dict[int, bytes]:
+def _private_values(data: bytes, *, strict: bool = False) -> Dict[int, bytes]:
     """Every odd-group (private) element value in ``data``, keyed by tag.
 
     Read through pydicom rather than by walking bytes, because a receiver is
@@ -1222,8 +1224,22 @@ def _private_values(data: bytes) -> Dict[int, bytes]:
     """
     from io import BytesIO
     try:
-        dataset = pydicom.dcmread(BytesIO(data), force=True)
-    except Exception:
+        from .carrier import Carrier as ByteCarrier, is_part10
+        if not is_part10(data):
+            if strict:
+                raise ValueError('retrieval is not a Part-10 instance')
+            return {}
+        if strict:
+            parsed = ByteCarrier.from_bytes(data)
+            if parsed.has_tail and parsed.transfer_syntax != '1.2.840.10008.1.2.1.99':
+                raise ValueError('retrieval contains an unreadable Data Set tail')
+        dataset = pydicom.dcmread(BytesIO(data), force=not strict)
+        if strict and (not getattr(dataset, 'SOPClassUID', None)
+                       or not getattr(dataset, 'SOPInstanceUID', None)):
+            raise ValueError('retrieval lacks a Data Set instance identity')
+    except Exception as exc:
+        if strict:
+            raise ValueError(f'unreadable retrieval: {exc}') from exc
         return {}
     values: Dict[int, bytes] = {}
     # Iterate the raw keys rather than the Dataset: `for element in dataset`
@@ -1233,7 +1249,9 @@ def _private_values(data: bytes) -> Dict[int, bytes]:
     # cost that element, not the whole verdict.
     try:
         tags = sorted(dataset.keys())
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise ValueError('retrieval elements could not be enumerated') from exc
         return {}
     for tag in tags:
         if tag.group % 2 == 0 or tag.element == 0x0010:
@@ -1241,7 +1259,9 @@ def _private_values(data: bytes) -> Dict[int, bytes]:
         try:
             element = dataset[tag]
             raw = element.value
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise ValueError(f'retrieved private value {tag} is unreadable') from exc
             continue
         if isinstance(raw, (bytes, bytearray)):
             values[int(element.tag)] = bytes(raw)
@@ -1271,8 +1291,13 @@ def compare_after_pipeline(original: bytes, retrieved: bytes) -> PipelineVerdict
         outcome a defender wants.
     """
     sent = _private_values(original)
-    back = _private_values(retrieved)
     sent_bytes = sum(len(v) for v in sent.values())
+    back = _private_values(retrieved)
+    if not back:
+        try:
+            back = _private_values(retrieved, strict=True)
+        except ValueError as exc:
+            return PipelineVerdict(SURVIVED_UNKNOWN, str(exc), sent_bytes, 0)
     back_bytes = sum(len(v) for v in back.values())
 
     if not sent:
@@ -1292,15 +1317,33 @@ def compare_after_pipeline(original: bytes, retrieved: bytes) -> PipelineVerdict
             SURVIVED_ALTERED,
             'private elements came back but none matched what was sent',
             sent_bytes, back_bytes)
+    changed = set(sent) - common
+    if changed:
+        return PipelineVerdict(
+            SURVIVED_ALTERED,
+            f'{len(common)} of {len(sent)} private element value(s) returned '
+            f'byte-identical; {len(changed)} were removed or changed',
+            sent_bytes, back_bytes)
 
     fmt_sent = executable_format(original)
     fmt_back = executable_format(retrieved)
     if fmt_sent is not None and fmt_sent == fmt_back:
-        return PipelineVerdict(
-            SURVIVED_INTACT,
-            f'retrieved copy is still a {fmt_sent.upper()} at offset 0 and '
-            f'carries the same {len(common)} private element value(s)',
-            sent_bytes, back_bytes)
+        validator = _EXECUTABLE_VALIDATORS[fmt_sent]
+        sent_problems = validator(original)
+        back_problems = validator(retrieved)
+        if not sent_problems and not back_problems:
+            return PipelineVerdict(
+                SURVIVED_INTACT,
+                f'retrieved copy is still a structurally valid '
+                f'{fmt_sent.upper()} at offset 0 and carries the same '
+                f'{len(common)} private element value(s)',
+                sent_bytes, back_bytes)
+        if not sent_problems and back_problems:
+            return PipelineVerdict(
+                SURVIVED_ALTERED,
+                f'private elements returned byte-identical, but the retrieved '
+                f'{fmt_sent.upper()} is structurally invalid: {back_problems[0]}',
+                sent_bytes, back_bytes)
 
     missing = 'never transmitted' if fmt_sent else 'not applicable'
     return PipelineVerdict(

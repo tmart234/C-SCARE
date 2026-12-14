@@ -8,6 +8,11 @@ DICOM file-seed baselines, and the rendered dcmqrscp.cfg — not inert metadata.
 """
 import importlib.util
 import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
 
 import pytest
 
@@ -19,6 +24,15 @@ HARNESS = os.path.join(REPO_ROOT, 'fuzz', 'harness')
 
 EXPECTED = {
     'file', 'parse', 'net-storescp', 'net-dcmrecv', 'net-dcmqrscp', 'scu',
+}
+
+EXPECTED_TARGETS = {
+    'file': 'fuzz_file.sh',
+    'parse': 'fuzz_file.sh',
+    'net-storescp': 'fuzz_net.sh',
+    'net-dcmrecv': 'fuzz_dcmrecv.sh',
+    'net-dcmqrscp': 'fuzz_dcmqrscp.sh',
+    'scu': 'fuzz_scu.sh',
 }
 
 
@@ -50,14 +64,7 @@ def test_load_all_profiles():
 
 
 def test_targets_derived_from_profiles():
-    assert greybox.TARGETS == {
-        'file': 'fuzz_file.sh',
-        'parse': 'fuzz_file.sh',
-        'net-storescp': 'fuzz_net.sh',
-        'net-dcmrecv': 'fuzz_dcmrecv.sh',
-        'net-dcmqrscp': 'fuzz_dcmqrscp.sh',
-        'scu': 'fuzz_scu.sh',
-    }
+    assert greybox.TARGETS == EXPECTED_TARGETS
     assert set(greybox.NET_TARGETS) == {
         'net-storescp', 'net-dcmrecv', 'net-dcmqrscp',
     }
@@ -75,6 +82,73 @@ def test_profile_name_mismatch_rejected(tmp_path):
 def test_missing_profile_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         profiles.load_profile('does-not-exist', repo=str(tmp_path))
+
+
+def _write_test_profile(tmp_path, overrides=None):
+    import copy
+    import yaml
+
+    raw = {
+        'schema': 1,
+        'name': 'bogus',
+        'engine': 'aflnet',
+        'kind': 'net-scp',
+        'harness': 'fuzz_net.sh',
+        'binary': 'storescp',
+        'build_subdir': 'build-net',
+        'port': 11112,
+        'input': {'mode': 'network'},
+        'association': {
+            'calling_ae': 'FUZZER',
+            'called_ae': 'TARGET',
+            'max_pdu_length': 16384,
+        },
+        'flows': [{
+            'name': 'echo',
+            'dimse': 'C_ECHO_RQ',
+            'abstract_syntax': 'VERIFICATION_SOP_CLASS_UID',
+            'transfer_syntaxes': ['DEFAULT_TRANSFER_SYNTAX_UID'],
+        }],
+        'argv': ['{{PORT}}'],
+        'triage': {'mode': 'net-replay', 'server_argv': ['{{PORT}}']},
+        'shutdown': {'signal': 'SIGINT'},
+    }
+    for path, value in (overrides or {}).items():
+        target = raw
+        parts = path.split('.')
+        for part in parts[:-1]:
+            target = target.setdefault(part, {})
+        if value is None:
+            target.pop(parts[-1], None)
+        else:
+            target[parts[-1]] = copy.deepcopy(value)
+    targets = tmp_path / 'fuzz' / 'targets'
+    targets.mkdir(parents=True)
+    (targets / 'bogus.yaml').write_text(yaml.safe_dump(raw))
+
+
+@pytest.mark.parametrize('overrides,message', [
+    ({'engine': 'honggfuzz'}, 'invalid engine'),
+    ({'kind': 'net-scp', 'engine': 'aflpp'}, 'requires engine'),
+    ({'input.mode': 'file'}, 'requires input/triage modes'),
+    ({'triage.mode': 'unknown'}, 'invalid triage mode'),
+    ({'port': 70000}, 'port must be in'),
+    ({'association.called_ae': 'A' * 17}, 'called_ae'),
+    ({'association.max_pdu_length': -1}, 'max_pdu_length'),
+    ({'flows': []}, 'requires flows'),
+    ({'flows': [{
+        'name': 'echo', 'dimse': 'C_ECHO_RQ',
+        'abstract_syntax': 'VERIFICATION_SOP_CLASS_UID',
+    }]}, 'requires transfer_syntaxes'),
+    ({'triage.server_argv': ['--listen']}, 'dynamic port requires'),
+    ({'shutdown.signal': 'SIGBOGUS'}, 'invalid shutdown signal'),
+    ({'argv': ['{{UNKNOWN}}']}, 'unknown token'),
+])
+def test_invalid_profile_schema_rejected(tmp_path, overrides, message):
+    _write_test_profile(tmp_path, overrides)
+
+    with pytest.raises(ValueError, match=message):
+        profiles.load_profile('bogus', repo=str(tmp_path))
 
 
 # --------------------------------------------------------------------------
@@ -108,6 +182,86 @@ def test_subst_tokens():
     assert profiles.subst('a{{WORKDIR}}b') == 'ab'
     # Non-strings pass through untouched.
     assert profiles.subst(5) == 5
+
+
+def _shell_functions(filename, names):
+    content = (Path(REPO_ROOT) / 'scripts' / filename).read_text()
+    return '\n'.join(re.search(
+        rf'^{re.escape(name)}\(\) \{{.*?^\}}', content,
+        re.MULTILINE | re.DOTALL).group(0) for name in names)
+
+
+@pytest.mark.skipif(os.name == 'nt' or not shutil.which('bash'), reason='POSIX Bash fixture')
+@pytest.mark.parametrize('workers', [['default'], [''], ['main', 'sec1']])
+def test_campaign_stats_count_only_active_workers_once(tmp_path, workers):
+    active = tmp_path / 'active output'
+    for worker in workers:
+        directory = active / worker
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'fuzzer_stats').write_text(
+            'corpus_count      : 6\nexecs_done        : 123\nedges_found       : 17\n')
+    stale = tmp_path / 'fuzz' / 'out' / 'file' / 'default'
+    stale.mkdir(parents=True)
+    (stale / 'fuzzer_stats').write_text('execs_done : 999999\n')
+    script = _shell_functions('campaign.sh', [
+        'find_stats_files', 'sum_stats_field', 'max_stats_field'])
+    script += '\nmapfile -t selected < <(find_stats_files)\nprintf "%s\\n" "${#selected[@]}"\n'
+    script += 'sum_stats_field execs_done "${selected[@]}"\nprintf "\\n"\n'
+    script += 'sum_stats_field corpus_count "${selected[@]}"\nprintf "\\n"\n'
+    script += 'max_stats_field edges_found "${selected[@]}"\n'
+    result = subprocess.run(['bash'], input=script, text=True, capture_output=True,
+                            env={**os.environ, 'OUT_DIR': str(active),
+                                 'REPO_ROOT': str(tmp_path), 'TARGET': 'file'}, check=True)
+    assert result.stdout.splitlines() == [
+        str(len(workers)), f'{123 * len(workers):.2f}',
+        f'{6 * len(workers):.2f}', '17']
+
+
+@pytest.mark.skipif(os.name == 'nt' or not shutil.which('bash'), reason='POSIX Bash fixture')
+@pytest.mark.parametrize('mode', [[], ['-M', 'main']])
+def test_shared_afl_launcher_honors_timeout(tmp_path, mode):
+    script = _shell_functions('profile_lib.sh', ['afl_exec'])
+    command = ['afl-fuzz', *mode, '-i', 'seeds', '-o', str(tmp_path), '--', 'target', '@@']
+    script += '\nafl_exec ' + shlex.join(command) + '\n'
+    result = subprocess.run(['bash'], input=script, text=True, capture_output=True,
+                            env={**os.environ, 'AFL_TIMEOUT_MS': '2500',
+                                 'CSCARE_PRINT_ARGV': '1'}, check=True)
+    assert shlex.split(result.stdout) == [command[0], '-t', '2500', *command[1:]]
+
+
+@pytest.mark.skipif(os.name == 'nt' or not shutil.which('bash'), reason='POSIX Bash fixture')
+def test_build_configuration_switch_refuses_stale_objects(tmp_path):
+    build = tmp_path / 'build'
+    functions = _shell_functions('build_dcmtk.sh', ['prepare_build_directory'])
+
+    def prepare(fingerprint):
+        return subprocess.run(['bash'], input=functions + '\nprepare_build_directory '
+                              + shlex.join([str(build), fingerprint]),
+                              text=True, capture_output=True)
+
+    assert prepare('initial').returncode == 0
+    (build / 'CMakeCache.txt').write_text('cached flags')
+    (build / 'target').write_bytes(b'preserved binary')
+    assert prepare('initial').returncode == 0
+    assert prepare('changed').returncode != 0
+    assert (build / 'target').read_bytes() == b'preserved binary'
+    (build / 'cscare-build-config.sha256').unlink()
+    assert prepare('initial').returncode != 0
+
+
+@pytest.mark.skipif(os.name == 'nt' or not shutil.which('bash'), reason='POSIX Bash fixture')
+@pytest.mark.parametrize('requested,symbols,valid', [
+    ('1', '__asan_init', True), ('1', '', False),
+    ('', '__asan_init', False), ('', '', True),
+])
+def test_build_checks_effective_sanitizer_symbols(requested, symbols, valid):
+    script = _shell_functions('build_dcmtk.sh', ['verify_binary_instrumentation'])
+    script += '\nnm() { printf "%s\\n" "$TEST_SYMBOLS"; }\nverify_binary_instrumentation target\n'
+    result = subprocess.run(['bash'], input=script, text=True, capture_output=True,
+                            env={**os.environ, 'AFL_USE_ASAN': requested,
+                                 'AFL_USE_UBSAN': '', 'AFL_USE_MSAN': '',
+                                 'TEST_SYMBOLS': symbols})
+    assert (result.returncode == 0) is valid
 
 
 # --------------------------------------------------------------------------

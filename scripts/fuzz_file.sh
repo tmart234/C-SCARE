@@ -8,7 +8,7 @@
 # Usage:
 #   scripts/fuzz_file.sh                 # profile: file
 #   scripts/fuzz_file.sh parse           # profile: parse
-#   CSCARE_PROFILE=<profile> scripts/fuzz_file.sh
+#   CSCARE_PROFILE=parse scripts/fuzz_file.sh
 #
 # For external/product harnesses whose binary is not under fuzz/<build_subdir>:
 #   CSCARE_TARGET_BINARY=/path/to/harness

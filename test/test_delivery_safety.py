@@ -24,7 +24,7 @@ import pydicom
 import pytest
 
 from c_scare import deliver, runner
-from c_scare.attacks import AttackResult
+from c_scare.attacks import AttackResult, AttackVerdict
 
 ABORT_PDU = b"\x07\x00" + struct.pack("!I", 4) + b"\x00\x00\x00\x00"
 
@@ -130,6 +130,81 @@ class TestPDUFraming:
 
         assert response is None
 
+    def test_reader_enforces_one_total_deadline(self):
+        from c_scare.dul import read_dul_pdu
+
+        class SlowBytes:
+            def __init__(self):
+                self.data = bytearray(_pdu(0x02))
+                self.calls = 0
+                self.timeout = None
+
+            def gettimeout(self):
+                return self.timeout
+
+            def settimeout(self, value):
+                self.timeout = value
+
+            def recv(self, size):
+                self.calls += 1
+                time.sleep(0.025)
+                return bytes([self.data.pop(0)]) if self.data else b''
+
+        source = SlowBytes()
+        response = read_dul_pdu(source, timeout=0.06)
+
+        assert response == b''
+        assert source.calls < 6
+
+    def test_reader_rejects_oversized_declaration_before_body(self):
+        from c_scare.dul import DULPDUTooLarge, read_dul_pdu
+
+        class HeaderOnly:
+            def __init__(self):
+                self.data = bytearray(_pdu(0x02, b'x' * 9)[:6])
+
+            def gettimeout(self):
+                return None
+
+            def settimeout(self, value):
+                pass
+
+            def recv(self, size):
+                chunk = bytes(self.data[:size])
+                del self.data[:size]
+                return chunk
+
+        with pytest.raises(DULPDUTooLarge) as raised:
+            read_dul_pdu(HeaderOnly(), max_body_length=8)
+
+        assert raised.value.declared_length == 9
+
+    def test_reader_restores_socket_timeout(self):
+        from c_scare.dul import read_dul_pdu
+
+        local, peer = socket.socketpair()
+        try:
+            local.settimeout(1.25)
+            assert read_dul_pdu(local, timeout=0.01) == b''
+            assert local.gettimeout() == 1.25
+        finally:
+            local.close()
+            peer.close()
+
+    def test_parsed_socket_reads_aggregated_pdus_one_at_a_time(self):
+        from c_scare.dul import DICOMSocket
+
+        local, peer = socket.socketpair()
+        try:
+            stream = DICOMSocket(local)
+            peer.sendall(_pdu(0x07, b'\x00' * 4) * 2)
+
+            assert stream.recv().pdu_type == 0x07
+            assert stream.recv().pdu_type == 0x07
+        finally:
+            local.close()
+            peer.close()
+
 
 class TestGracefulTeardown:
     def test_send_pdu_aborts_before_closing(self, stub):
@@ -150,6 +225,19 @@ class TestGracefulTeardown:
 
 
 class TestSequenceExpectations:
+    def test_setup_acceptance_is_not_a_fragment_attack_finding(self, monkeypatch):
+        from c_scare.attacks import StateMachineAttacks
+        from c_scare.responders import accept_association
+        from c_scare.monitor import ProtocolMonitor
+        case = StateMachineAttacks.unterminated_command_fragment()
+        replies = [accept_association(case.metadata['steps'][0])] + [None] * 8
+        monkeypatch.setattr(deliver, 'send_sequence', lambda *args, **kwargs: replies)
+        runner._run_monitored_test(argparse.Namespace(_monitors=[ProtocolMonitor()]),
+                                   case, ('127.0.0.1', 1), 1)
+        assert case.verdict is AttackVerdict.INCONCLUSIVE
+        assert not any(report.detected for report in case.monitor_reports)
+        assert len(case.metadata['sequence_evidence']) == 9
+
     def test_abort_and_everything_after_it_is_unanswerable(self):
         steps = [_pdu(0x01), ABORT_PDU, _pdata()]
         assert runner._sequence_expectations(steps) == [True, False, False]
@@ -383,7 +471,7 @@ class TestUndeliveredIsNotAFinding:
     stay a finding.
     """
 
-    def _outcome_result(self, reason, status=None):
+    def _outcome_result(self, reason, status=None, delivered=None):
         """Run one C-STORE delivery whose outcome is fixed, and monitor it."""
         from c_scare import deliver as deliver_mod
         from c_scare.monitor import ProtocolMonitor
@@ -399,7 +487,8 @@ class TestUndeliveredIsNotAFinding:
 
         original = runner.deliver.send_cstore_outcome
         runner.deliver.send_cstore_outcome = (
-            lambda *a, **k: deliver_mod.CStoreOutcome(status, reason))
+            lambda *a, **k: deliver_mod.StoreOutcome.from_dimse(
+                status, reason, reached_parser=delivered))
         try:
             _response, error = runner._deliver(
                 args, result, ('127.0.0.1', 11112), 1.0)
@@ -412,7 +501,8 @@ class TestUndeliveredIsNotAFinding:
         return result, error, monitor.post_test()
 
     @pytest.mark.parametrize('reason', ['rejected', 'no_context',
-                                        'unavailable:scapy', 'error:ValueError'])
+                                        'unavailable:scapy',
+                                        'refused', 'reset', 'timeout'])
     def test_undelivered_reasons_are_not_detections(self, reason):
         result, error, report = self._outcome_result(reason)
         assert error == f'undelivered:{reason}'
@@ -420,6 +510,12 @@ class TestUndeliveredIsNotAFinding:
             f'{reason} reported as a finding against a target it never reached')
         assert report.finding_type == 'delivery:not_delivered'
         assert result.metadata['delivery_error'] == reason
+
+    def test_local_error_is_not_a_target_finding(self):
+        _result, error, report = self._outcome_result('error:ValueError')
+        assert error == 'error:ValueError'
+        assert report.finding_type == 'execution:tool_error'
+        assert not report.detected
 
     @pytest.mark.parametrize('reason,expected', [
         ('refused', 'network:connection_refused'),
@@ -429,7 +525,7 @@ class TestUndeliveredIsNotAFinding:
     ])
     def test_target_behaviour_stays_a_finding(self, reason, expected):
         """The fix must not silence the failures that are the target's doing."""
-        _result, _error, report = self._outcome_result(reason)
+        _result, _error, report = self._outcome_result(reason, delivered=True)
         assert report.detected is True
         assert report.finding_type == expected
 
@@ -470,6 +566,22 @@ class TestUndeliveredIsNotAFinding:
                          description='d', expected_behavior='e')])
         assert capsys.readouterr().out == ''
 
+    def test_monitored_undelivered_result_is_inconclusive(self, monkeypatch):
+        from c_scare.monitor import ProtocolMonitor
+
+        result = AttackResult(
+            name='probe', category='parser', payload=b'x',
+            description='probe', expected_behavior='reach parser')
+        args = argparse.Namespace(_monitors=[ProtocolMonitor()])
+        monkeypatch.setattr(
+            runner, '_deliver',
+            lambda *args: (None, 'undelivered:rejected'))
+
+        runner._run_monitored_test(
+            args, result, ('127.0.0.1', 104), 1.0)
+
+        assert result.verdict is AttackVerdict.INCONCLUSIVE
+
 
 class TestCStoreOutcomeReasons:
     """``send_cstore_outcome`` has to name the cause, not just the symptom."""
@@ -486,21 +598,37 @@ class TestCStoreOutcomeReasons:
         monkeypatch.setattr(builtins, '__import__', no_client)
         outcome = deliver.send_cstore_outcome(
             ('127.0.0.1', 1), b'x', '1.2.840.10008.5.1.4.1.1.7')
+        from c_scare.transport import StoreOutcome
+        assert isinstance(outcome, StoreOutcome)
         assert outcome.status is None
         assert outcome.reason.startswith('unavailable')
         assert outcome.delivered is False
 
-    def test_connection_refused_is_not_read_as_an_association_rejection(self):
-        """Nothing listens on port 1, so this drives the real transport path.
+    def test_connection_refused_is_not_read_as_an_association_rejection(
+            self, monkeypatch):
+        """A transport refusal must not be mislabeled A-ASSOCIATE-RJ."""
+        import c_scare.client as client_mod
 
-        associate() catches the ConnectionRefusedError and returns False, the
-        same as an A-ASSOCIATE-RJ. Reporting a dead port as "the SCP refused
-        the association" sends an operator hunting for an AE title problem.
-        """
+        class RefusedSession:
+            assoc_established = False
+            last_reject = None
+            last_error = 'ConnectionRefusedError: refused'
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def associate(self, *args, **kwargs):
+                return False
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(client_mod, 'DICOMSession', RefusedSession)
         outcome = deliver.send_cstore_outcome(
             ('127.0.0.1', 1), b'x', '1.2.840.10008.5.1.4.1.1.7', timeout=1.0)
         assert outcome.status is None
         assert outcome.reason == 'refused'
+        assert outcome.delivered is False
 
     @pytest.mark.parametrize('last_reject,last_error,expected', [
         ({'result': 1, 'source': 1, 'reason': 7}, None, 'rejected'),
@@ -528,10 +656,9 @@ class TestCStoreOutcomeReasons:
             ('127.0.0.1', 11112), b'x', '1.2.3') == 0xA700
 
     def test_delivered_flag_splits_the_reasons(self):
-        for reason in ('refused', 'reset', 'timeout', 'no_status'):
-            assert deliver.CStoreOutcome(None, reason).delivered is True
+        assert deliver.CStoreOutcome(None, 'no_status').delivered is True
         for reason in ('rejected', 'no_context', 'unavailable:scapy',
-                       'error:ValueError'):
+                       'error:ValueError', 'refused', 'reset', 'timeout'):
             assert deliver.CStoreOutcome(None, reason).delivered is False
         assert deliver.CStoreOutcome(0x0000, None).delivered is True
 
@@ -591,6 +718,28 @@ class TestPart10PayloadsReachAParser:
             argparse.Namespace(delivery='pdu'), polyglot) == 'pdu'
         assert runner._delivery_kind(
             argparse.Namespace(delivery='auto'), polyglot) == 'cstore'
+
+    def test_dicomdir_cves_route_to_offline_media(self, monkeypatch):
+        from c_scare.attacks import CVEAttacks
+
+        cases = CVEAttacks.cve_2026_32711_dicomdir_traversal()
+        args = argparse.Namespace(
+            delivery='auto', mutate=None, dry_run=None,
+            max_associations=None)
+        monkeypatch.setattr(
+            runner.deliver, 'send_pdu',
+            lambda *a, **k: pytest.fail('media attacks must not use a socket'))
+        monkeypatch.setattr(
+            runner.deliver, 'send_cstore',
+            lambda *a, **k: pytest.fail('media attacks must not use C-STORE'))
+
+        for result in cases:
+            assert runner._delivery_kind(args, result) == 'media'
+            response, error = runner._deliver(
+                args, result, ('127.0.0.1', 11112), 1.0)
+            assert response is None
+            assert error == \
+                'undelivered:media_only:use_c-scare-media-attacks'
 
     def test_is_part10_requires_the_preamble(self):
         assert runner.is_part10(b'\x00' * 128 + b'DICM' + b'x' * 8)
@@ -760,11 +909,52 @@ class TestStorageAcceptanceIsADetection:
         monkeypatch.setattr(runner, '_get_monitors', lambda _a: [monitor])
         runner._run_monitored_test(args, result, ('127.0.0.1', 11112), 1.0)
 
-        assert result.success is True, 'a stored polyglot did not raise a finding'
+        assert result.verdict is AttackVerdict.FINDING, (
+            'a stored polyglot did not raise a finding')
         assert result.monitor_reports[0].finding_type == 'storage:payload_accepted'
 
 
 class TestRoundTripTellsUsWhatTheArchiveKept:
+    def test_carried_retrieval_uses_effective_stored_identity_and_bytes(self, monkeypatch):
+        from unittest.mock import Mock
+        from c_scare import transport
+        from c_scare.carrier import Carrier
+        from c_scare.file import secondary_capture_carrier
+        from c_scare.attacks import ParserAttacks
+        carrier = Carrier.from_bytes(secondary_capture_carrier())
+        channel = Mock(carries_whole_file=False)
+        channel.name = 'dimse'
+        channel.store.return_value = transport.StoreOutcome.from_dimse(0)
+        channel.retrieve.return_value = transport.RetrieveOutcome(None, 'test')
+        args = argparse.Namespace(_transport=channel, mutate='bitflip')
+        monkeypatch.setattr(runner, '_get_cstore_file_selection', lambda args:
+                            runner.CStoreCarrierSelection('memory', (carrier,)))
+        case = ParserAttacks.null_in_string()
+        runner._deliver(args, case, ('127.0.0.1', 1), 1)
+        sent, _returned, _reason = runner._round_trip(args, case, ('127.0.0.1', 1), 1)
+        assert channel.retrieve.call_args.kwargs['sop_instance_uid'] == \
+            channel.store.call_args.kwargs['sop_instance_uid']
+        assert sent == case.sent_payload
+        assert channel.store.call_args.args[0] in sent
+
+    def test_sequence_mutation_changes_the_sent_steps(self, monkeypatch):
+        from unittest.mock import Mock
+        from c_scare.attacks import StateMachineAttacks
+        case = StateMachineAttacks.unterminated_command_fragment()
+        send = Mock(return_value=[None])
+        monkeypatch.setattr(deliver, 'send_sequence', send)
+        runner._deliver(argparse.Namespace(mutate='bitflip'), case, ('127.0.0.1', 1), 1)
+        assert send.call_args.args[1] != case.metadata['steps']
+
+    def test_dicomweb_only_run_does_not_open_a_dimse_connection(self, monkeypatch):
+        def forbidden(*args, **kwargs):
+            pytest.fail('unexpected DIMSE delivery')
+        monkeypatch.setattr(deliver, 'send_pdu', forbidden)
+        case = AttackResult('raw', 'protocol', b'raw', 'test', 'test')
+        _response, error = runner._deliver(
+            argparse.Namespace(dicomweb_url='http://test.invalid'), case, ('localhost', 1), 1)
+        assert error.startswith('undelivered:unsupported_transport')
+
     """Acceptance cannot separate a distribution channel from a sanitiser.
 
     An archive that stores a polyglot and one that stores it *and hands it

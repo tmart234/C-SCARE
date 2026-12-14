@@ -20,11 +20,9 @@ DEFAULT_UBSAN_OPTIONS = 'print_stacktrace=1:halt_on_error=0'
 class InstrumentedProcess:
     """Manage a subprocess with stderr capture for sanitizer monitoring."""
 
-    def __init__(self, cmd: List[str], env: Optional[Dict[str, str]] = None,
-                 ready_timeout: float = 10.0):
+    def __init__(self, cmd: List[str], env: Optional[Dict[str, str]] = None):
         self._cmd = cmd
         self._user_env = env or {}
-        self._ready_timeout = ready_timeout
         self._proc: Optional[subprocess.Popen] = None
         self._stderr_file = None
         self._stderr_path: Optional[str] = None
@@ -43,16 +41,21 @@ class InstrumentedProcess:
         self._stderr_path = self._stderr_file.name
         self._read_offset = 0
 
-        self._proc = subprocess.Popen(
-            self._cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=self._stderr_file,
-            env=env,
-        )
+        try:
+            self._proc = subprocess.Popen(
+                self._cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=self._stderr_file,
+                env=env,
+            )
+        except BaseException:
+            self._cleanup_stderr()
+            raise
 
     def stop(self) -> int:
         """Stop the process and return its exit code."""
         if self._proc is None:
+            self._cleanup_stderr()
             return 0
         if self._proc.poll() is None:
             self._proc.terminate()

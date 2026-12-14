@@ -54,6 +54,30 @@ OFFSETS = [0x40, 0x100, 0x180, 0x400]
 BITS = [32, 64]
 
 
+@pytest.mark.parametrize('returned', [b'', b'not a DICOM file', b'<html>error</html>'])
+def test_unreadable_retrieval_is_not_claimed_as_sanitization(returned):
+    from c_scare.file import secondary_capture_carrier
+    original, _offset = polyglot.embed_in_carrier(
+        secondary_capture_carrier(), lambda offset: b'PRIVATE-CONTENT')
+    verdict = polyglot.compare_after_pipeline(original, returned)
+    assert verdict.outcome == polyglot.SURVIVED_UNKNOWN
+
+
+def test_meta_only_retrieval_is_not_claimed_as_sanitization():
+    from c_scare.file import part10_file, standard_file_meta, secondary_capture_carrier
+    original, _offset = polyglot.embed_in_carrier(
+        secondary_capture_carrier(), lambda offset: b'PRIVATE-CONTENT')
+    returned = part10_file(standard_file_meta())
+    assert polyglot.compare_after_pipeline(original, returned).outcome == polyglot.SURVIVED_UNKNOWN
+
+
+def test_binary_zeroes_are_not_spare_padding():
+    from c_scare.file import secondary_capture_carrier
+    zones = enumerate_safe_zones(secondary_capture_carrier(rows=1, columns=1))
+    assert not any(zone.kind == 'element_padding' and '(7FE0,0010)' in zone.note
+                   for zone in zones)
+
+
 def _standalone(pe_offset, bits=64):
     """A minimal file: DOS header, filler, then the PE image at ``pe_offset``."""
     head = dos_header(pe_offset)

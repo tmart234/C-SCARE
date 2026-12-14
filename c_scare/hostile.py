@@ -108,20 +108,23 @@ def _structural_mutate(payload, mode, seed):
     """Best-effort structure-aware mutation via Corruptor; falls back to a raw
     byte flip if the payload can't be parsed as a dataset."""
     try:
-        import pydicom
-        from io import BytesIO
-        from .corruptor import Corruptor
-        ds = pydicom.dcmread(BytesIO(payload), force=True)
-        tags = [int(elem.tag) for elem in ds]
-        if not tags:
+        from .carrier import Carrier
+        carrier = Carrier.from_bytes(payload)
+        if not carrier.elements:
             return bitflip_bytes(payload, n=1, seed=seed)
-        target = tags[seed % len(tags)]
-        c = Corruptor(payload)
+        target = carrier.elements[seed % len(carrier.elements)]
+        offset = len(payload) - len(carrier.dataset)
+        mutated = bytearray(payload)
         if mode == "vr":
-            c.set_vr(target, "XX")
-        else:  # length
-            c.set_length(target, 0xFFFFFFFF)
-        return c.encode()
+            if carrier.implicit_vr:
+                return bitflip_bytes(payload, n=1, seed=seed)
+            start = offset + target.start + 4
+            mutated[start:start + 2] = b'XX'
+        else:
+            width = 4 if carrier.implicit_vr or target.long_form else 2
+            start = offset + target.value_start - width
+            mutated[start:start + width] = b'\xff' * width
+        return bytes(mutated)
     except Exception:
         return bitflip_bytes(payload, n=1, seed=seed)
 

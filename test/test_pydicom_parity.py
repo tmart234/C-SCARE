@@ -29,7 +29,7 @@ from pydicom.filebase import DicomBytesIO  # noqa: E402
 from pydicom.filereader import read_dataset  # noqa: E402
 from pydicom.filewriter import write_dataset  # noqa: E402
 
-from c_scare.element import Dataset, Element, Tag  # noqa: E402
+from c_scare.element import Dataset, Element, Sequence, Tag  # noqa: E402
 from c_scare.pixel import EncapsulatedPixelData  # noqa: E402
 
 SEQ_DELIM = b"\xFE\xFF\xDD\xE0\x00\x00\x00\x00"
@@ -125,6 +125,17 @@ class TestAttributeTagVR:
 
 
 class TestMultiValuedElements:
+    @pytest.mark.parametrize('tag,vr,value', [
+        (0x00280030, 'DS', ['0.5', '0.5']),
+        (0x00283002, 'US', [16, 0, 16]),
+        (0x00100010, 'PN', 'Doe^John'),
+    ])
+    def test_conversion_uses_actual_pydicom_value_types(self, tag, vr, value):
+        source = PDDataset()
+        source[tag] = DataElement(tag, vr, value)
+        assert Dataset.from_pydicom(source).encode() == pydicom_bytes(
+            tag, vr, value, implicit=False)
+
     def test_text_values_join_with_backslash(self):
         value = ["ORIGINAL", "PRIMARY"]
         assert cscare_bytes(0x00080008, "CS", value) == \
@@ -143,6 +154,15 @@ class TestMultiValuedElements:
 
 
 class TestDatasetParity:
+    def test_keyword_access_matches_integer_and_tuple_access(self):
+        dataset = Dataset() / Element(0x0010, 0x0010, 'PN', 'Review')
+        assert dataset['PatientName'] is dataset[0x00100010]
+        assert dataset['PatientName'] is dataset[0x0010, 0x0010]
+        assert dataset['PatientID'] is None
+        assert dataset.get('not_a_keyword', 'missing') == 'missing'
+        with pytest.raises(KeyError):
+            dataset['not_a_keyword']
+
     ITEMS = [
         (0x00080016, "UI", "1.2.840.10008.5.1.4.1.1.7"),
         (0x00080018, "UI", "1.2.3.4.5"),
@@ -178,6 +198,43 @@ class TestDatasetParity:
         ds = read_dataset(bio, is_implicit_VR=implicit, is_little_endian=True)
         assert ds.PatientName == "Doe^John"
         assert ds.SOPClassUID == "1.2.840.10008.5.1.4.1.1.7"
+
+
+class TestSequenceParity:
+    @pytest.mark.parametrize('implicit', [True, False])
+    @pytest.mark.parametrize('undefined', [True, False])
+    def test_entire_sequence_matches_pydicom(self, implicit, undefined):
+        item = Dataset() / Element(0x0008, 0x0100, 'SH', 'CODE1')
+        sequence = Sequence([item])
+        sequence.undefined_length = undefined
+        encoded = Element(0x0008, 0x2218, 'SQ', sequence).encode(implicit_vr=implicit)
+        source = PDDataset()
+        child = PDDataset()
+        child.CodeValue = 'CODE1'
+        child.is_undefined_length_sequence_item = undefined
+        source.AnatomicRegionSequence = [child]
+        source[0x00082218].is_undefined_length = undefined
+        buffer = DicomBytesIO()
+        buffer.is_implicit_VR = implicit
+        buffer.is_little_endian = True
+        write_dataset(buffer, source)
+        assert encoded == buffer.getvalue()
+
+    def test_raw_sequence_length_override_still_lies(self):
+        encoded = Element(0x0008, 0x2218, 'SQ', Sequence()).with_length(3).encode()
+        assert struct.unpack_from('<I', encoded, 8)[0] == 3
+        assert encoded.endswith(SEQ_DELIM)
+
+    @pytest.mark.parametrize("implicit", [True, False], ids=["implicit", "explicit"])
+    def test_item_dataset_uses_parent_transfer_syntax(self, implicit):
+        item = Dataset() / Element(0x0008, 0x0100, "SH", "CODE1")
+        got = Element(0x0008, 0x2218, "SQ", Sequence([item])).encode(
+            implicit_vr=implicit, little_endian=True)
+        expected_item = pydicom_bytes(
+            0x00080100, "SH", "CODE1", implicit=implicit)
+        item_start = got.index(b"\xFE\xFF\x00\xE0") + 8
+
+        assert got[item_start:item_start + len(expected_item)] == expected_item
 
 
 class TestEncapsulationParity:
@@ -281,7 +338,8 @@ class TestEncapsulatedAttacksAreDeliverable:
         group, element = struct.unpack("<HH", result.payload[:4])
         assert (group, element) == (0x7FE0, 0x0010), \
             f"{name} starts with ({group:04X},{element:04X}), not Pixel Data"
-        assert struct.unpack("<I", result.payload[4:8])[0] == 0xFFFFFFFF
+        assert result.payload[4:6] == b'OB'
+        assert struct.unpack("<I", result.payload[8:12])[0] == 0xFFFFFFFF
 
     @pytest.mark.parametrize("name,min_fragments", [
         ("fragment_count_bomb", 10000),
@@ -292,9 +350,9 @@ class TestEncapsulatedAttacksAreDeliverable:
 
         result = {r.name: r for r in MemoryAttacks.all()}[name]
         bio = DicomBytesIO(result.payload)
-        bio.is_implicit_VR = True
+        bio.is_implicit_VR = False
         bio.is_little_endian = True
-        ds = read_dataset(bio, is_implicit_VR=True, is_little_endian=True)
+        ds = read_dataset(bio, is_implicit_VR=False, is_little_endian=True)
 
         value = DicomBytesIO(ds[0x7FE00010].value)
         value.is_implicit_VR = True

@@ -130,6 +130,18 @@ class TestEncapsulatedPixelData:
         assert parsed.fragments[0].data == b'\xFF\xD8\xFF\xD9'
         assert parsed.fragments[1].data == b'\x00\x01\x02\x03'
 
+    def test_from_pydicom_parses_byte_valued_encapsulation(self):
+        pydicom = pytest.importorskip('pydicom')
+        from pydicom.encaps import encapsulate
+
+        dataset = pydicom.Dataset()
+        dataset.PixelData = encapsulate([b'\xFF\xD8\xFF\xD9'])
+        parsed = EncapsulatedPixelData.from_pydicom(
+            dataset.data_element('PixelData'))
+
+        assert len(parsed.fragments) == 1
+        assert parsed.fragments[0].data == b'\xFF\xD8\xFF\xD9'
+
     def test_corrupt_fragment(self):
         epd = EncapsulatedPixelData()
         epd.add_fragment(b'\xFF\xD8\xFF\xD9')
@@ -141,6 +153,13 @@ class TestPixelData:
     def test_expected_size(self):
         pd = PixelData(rows=256, cols=256, bits_allocated=16)
         assert pd.expected_size() == 256 * 256 * 2
+
+    def test_one_bit_expected_size_rounds_total_bits_up(self):
+        assert PixelData(
+            rows=1, cols=8, bits_allocated=1).expected_size() == 1
+
+    def test_explicit_empty_data_stays_empty(self):
+        assert PixelData(data=b'').encode() == b''
 
     def test_dimension_mismatch(self):
         pd = PixelData.dimension_mismatch(512, 512, b'\x00' * 10)
@@ -167,7 +186,8 @@ try:
         DICOMEncapsulatedPixelData,
         HAS_SCAPY,
     )
-    from scapy.packet import raw as scapy_raw, fuzz as scapy_fuzz
+    from scapy.compat import raw as scapy_raw
+    from scapy.packet import fuzz as scapy_fuzz
     SCAPY_AVAILABLE = HAS_SCAPY
 except (ImportError, Exception):
     SCAPY_AVAILABLE = False

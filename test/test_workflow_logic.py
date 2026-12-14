@@ -84,6 +84,32 @@ class TestBuildQuery:
 class TestAeBruteHonesty:
     """W1 must not turn an unreachable host into a verdict."""
 
+    def test_transient_reject_proves_neither_identity_nor_credential(self, monkeypatch):
+        class Session:
+            attempts = 0
+            last_error = None
+            last_reject = {'result': 2, 'source': 3, 'reason': 2}
+            user_identity_response = None
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def associate(self, *args, **kwargs):
+                type(self).attempts += 1
+                return type(self).attempts > 1
+
+            def __exit__(self, *args):
+                pass
+
+        monkeypatch.setattr(wf, 'DICOMSession', Session)
+        result = wf.ae_brute('localhost', 1, ['UNKNOWN'])[0]
+        assert not result.aet_recognized
+        Session.attempts = 0
+        results = wf.cred_brute('localhost', 1, 'UNKNOWN', [('dummy', 'dummy')])
+        assert results[1].accepted
+        assert results[1].identity_enforced is None
+        assert not results[1].credential_verified
+
     def test_unreachable_target_is_inconclusive_not_rejected(self, quiet_logs):
         results = wf.ae_brute('127.0.0.1', 1, ['PACS', 'ORTHANC'], timeout=1.0)
         assert len(results) == 2
@@ -135,6 +161,25 @@ class TestCredBruteCalibration:
         # The full list is still attempted so the pattern is visible.
         assert [r.username for r in results[1:]] == ['admin', 'root']
 
+    def test_username_only_check_does_not_verify_password(self, quiet_logs):
+        from pynetdicom import evt
+
+        def on_user_id(event):
+            return event.primary_field == b'realuser', None
+
+        server, port = _server('USERONLY', enforce_identity=True,
+                               evt_handlers=[(evt.EVT_USER_ID, on_user_id)])
+        try:
+            results = wf.cred_brute(
+                '127.0.0.1', port, 'USERONLY',
+                [('realuser', 'unchecked'), ('realuser', 'also-unchecked')],
+                timeout=5.0)
+        finally:
+            server.shutdown()
+
+        assert not any(result.credential_verified for result in results)
+        assert len([result for result in results if not result.is_baseline]) == 2
+
     def test_enforcing_target_verifies_only_the_real_credential(self, quiet_logs):
         from pynetdicom import evt
 
@@ -170,6 +215,34 @@ class TestCredBruteCalibration:
                 'no answer means enforcement cannot be determined either way')
             assert not result.credential_verified
 
+    def test_inconclusive_baseline_cannot_verify_later_acceptance(self, monkeypatch):
+        class FakeSession:
+            attempts = 0
+
+            def __init__(self, *args, **kwargs):
+                self.user_identity_response = None
+                self.last_reject = None
+                self.last_error = None
+
+            def associate(self, *args, **kwargs):
+                type(self).attempts += 1
+                if type(self).attempts == 1:
+                    self.last_error = 'baseline timeout'
+                    return False
+                return True
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(wf, 'DICOMSession', FakeSession)
+        results = wf.cred_brute(
+            '127.0.0.1', 1, 'X', [('accepted', 'secret')])
+
+        assert results[0].error == 'baseline timeout'
+        assert results[1].accepted
+        assert results[1].identity_enforced is None
+        assert not results[1].credential_verified
+
     def test_baseline_can_be_disabled(self, quiet_logs):
         server, port = _server('NOAUTHSCP')
         try:
@@ -181,3 +254,4 @@ class TestCredBruteCalibration:
         assert not any(r.is_baseline for r in results)
         # Without calibration the driver must not claim enforcement either way.
         assert results[0].identity_enforced is None
+        assert not results[0].credential_verified

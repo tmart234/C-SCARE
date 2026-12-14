@@ -39,41 +39,20 @@ Note on PS3.5 encoding:
 """
 
 import logging
-import socket
 import struct
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union, TYPE_CHECKING
+from typing import (
+    Any,
+    Dict,
+    Generator,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+)
 
-# =============================================================================
-# SCAPY IPv6 FIX - Must run before any scapy.layers imports
-# Fixes KeyError: 'scope' in containerized environments without full IPv6
-# =============================================================================
-class _FakeRoute6:
-    """Fake Route6 class to avoid IPv6 routing errors in containers."""
-    routes = []
-    def resync(self): pass
-    def route(self, *args, **kwargs): return ("::", "::", "::")
-
-try:
-    import scapy.config
-    scapy.config.conf.route6 = _FakeRoute6()
-except Exception:
-    pass
-# =============================================================================
-
-# Handle Self import for backwards compatibility across Python versions
-# Per scapy devs: use scapy.compat.Self for backwards compatibility
-try:
-    from scapy.compat import Self
-except ImportError:
-    try:
-        from typing import Self  # Python 3.11+
-    except ImportError:
-        # Fallback for Python < 3.11 without scapy.compat.Self
-        if TYPE_CHECKING:
-            from typing_extensions import Self
-        else:
-            Self = Any  # Runtime fallback
-
+from scapy.compat import plain_str, raw
 from scapy.packet import Packet, bind_layers
 from scapy.error import Scapy_Exception
 from scapy.fields import (
@@ -85,175 +64,21 @@ from scapy.fields import (
     FieldLenField,
     IntField,
     LenField,
+    MultiEnumField,
     PacketListField,
     ShortField,
     StrFixedLenField,
     StrLenField,
 )
-from scapy.layers.inet import TCP
-from scapy.supersocket import StreamSocket
-from scapy.volatile import RandShort, RandInt, RandString
-
-__all__ = [
- 
-    # Constants
- 
-    "DICOM_PORT",
-    "DICOM_PORT_ALT",
-    "APP_CONTEXT_UID",
-    # Transfer Syntax UIDs (PS3.5 Annex A)
-    "DEFAULT_TRANSFER_SYNTAX_UID",
-    "IMPLICIT_VR_LITTLE_ENDIAN_UID",
-    "EXPLICIT_VR_LITTLE_ENDIAN_UID",
-    "EXPLICIT_VR_BIG_ENDIAN_UID",
-    "DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN_UID",
-    "JPEG_BASELINE_UID",
-    "JPEG_LOSSLESS_UID",
-    "JPEG_LS_LOSSLESS_UID",
-    "JPEG_LS_LOSSY_UID",
-    "JPEG_2000_LOSSLESS_UID",
-    "JPEG_2000_UID",
-    "RLE_LOSSLESS_UID",
-    "HTJP2K_LOSSLESS_UID",
-    "HTJP2K_LOSSLESS_RPCL_UID",
-    "HTJP2K_UID",
-    # SOP Class UIDs (PS3.4)
-    "VERIFICATION_SOP_CLASS_UID",
-    "CT_IMAGE_STORAGE_SOP_CLASS_UID",
-    "PATIENT_ROOT_QR_FIND_SOP_CLASS_UID",
-    "PATIENT_ROOT_QR_MOVE_SOP_CLASS_UID",
-    "PATIENT_ROOT_QR_GET_SOP_CLASS_UID",
-    "STUDY_ROOT_QR_FIND_SOP_CLASS_UID",
-    "STUDY_ROOT_QR_MOVE_SOP_CLASS_UID",
-    "STUDY_ROOT_QR_GET_SOP_CLASS_UID",
-    "MODALITY_WORKLIST_FIND_SOP_CLASS_UID",
-    "MPPS_SOP_CLASS_UID",
-    "STORAGE_COMMITMENT_SOP_CLASS_UID",
-    "STORAGE_COMMITMENT_SOP_INSTANCE_UID",
-    "MR_IMAGE_STORAGE_SOP_CLASS_UID",
-    "SECONDARY_CAPTURE_SOP_CLASS_UID",
-    "IMPLEMENTATION_CLASS_UID",
-
-    # PDU Classes (PS3.8 Section 9.3)
- 
-    "DICOM",
-    "A_ASSOCIATE_RQ",
-    "A_ASSOCIATE_AC",
-    "A_ASSOCIATE_RJ",
-    "P_DATA_TF",
-    "A_RELEASE_RQ",
-    "A_RELEASE_RP",
-    "A_ABORT",
-    "PresentationDataValueItem",
-    # Transport (PS3.8 Section 9.1) - reusable DICOM UL socket + framing
-    "DICOMSocket",
-    "read_dul_pdu",
-    "PDU_HEADER_LEN",
- 
-    # Variable Items (PS3.8 Section 9.3.2)
- 
-    "DICOMVariableItem",
-    "DICOMApplicationContext",
-    "DICOMPresentationContextRQ",
-    "DICOMPresentationContextAC",
-    "DICOMAbstractSyntax",
-    "DICOMTransferSyntax",
-    "DICOMUserInformation",
-    "DICOMMaximumLength",
-    "DICOMGenericItem",
- 
-    # Extended User Info Sub-Items (PS3.7 D.3.3)
- 
-    "DICOMImplementationClassUID",
-    "DICOMAsyncOperationsWindow",
-    "DICOMSCPSCURoleSelection",
-    "DICOMImplementationVersionName",
-    "DICOMSOPClassExtendedNegotiation",
-    "DICOMSOPClassCommonExtendedNegotiation",
-    "DICOMUserIdentity",
-    "DICOMUserIdentityResponse",
-    # DIMSE Field Classes
-    "DICOMAETitleField",
-    "DICOMElementField",
-    "DICOMUIDField",
-    "DICOMUSField",
-    "DICOMULField",
-    "DICOMAEDIMSEField",
-    "DICOMATField",
-    # DIMSE Base Class
-    "DIMSEPacket",
-    # DIMSE-C Commands (PS3.7 Section 9.3)
-    "C_ECHO_RQ",
-    "C_ECHO_RSP",
-    "C_STORE_RQ",
-    "C_STORE_RSP",
-    "C_FIND_RQ",
-    "C_FIND_RSP",
-    "C_MOVE_RQ",
-    "C_MOVE_RSP",
-    "C_GET_RQ",
-    "C_GET_RSP",
-    "C_CANCEL_RQ",
-     # DIMSE-N Commands (PS3.7 Section 10.3)
-     "N_EVENT_REPORT_RQ",
-    "N_EVENT_REPORT_RSP",
-    "N_GET_RQ",
-    "N_GET_RSP",
-    "N_SET_RQ",
-    "N_SET_RSP",
-    "N_ACTION_RQ",
-    "N_ACTION_RSP",
-    "N_CREATE_RQ",
-    "N_CREATE_RSP",
-    "N_DELETE_RQ",
-    "N_DELETE_RSP",
-     # Utilities
-     "parse_dimse_status",
-    "parse_dimse_command_us",
-    "parse_dimse_command_field",
-    "_uid_to_bytes",
-    "_uid_to_bytes_raw",
-    "build_presentation_context_rq",
-    "build_user_information",
-    "raw_ae_title",
-    "raw_item",
-    "raw_presentation_context",
-    "raw_user_information",
-    "raw_associate_rq_with_items",
-    "raw_associate_rq",
-    "raw_release_rq",
-    "_uid_to_bytes_raw",
-    "build_user_identity",
-     # DIMSE Status Codes (PS3.7 Annex C)
-     "STATUS_SUCCESS",
-    "STATUS_CANCEL",
-    "STATUS_PENDING",
-    "STATUS_PENDING_WARNINGS",
-    "STATUS_WARNING_ATTRIBUTE_LIST",
-    "STATUS_WARNING_ATTR_OUT_OF_RANGE",
-    "STATUS_ERR_SOP_CLASS_NOT_SUPPORTED",
-    "STATUS_ERR_CLASS_INSTANCE_CONFLICT",
-    "STATUS_ERR_DUPLICATE_SOP_INSTANCE",
-    "STATUS_ERR_DUPLICATE_INVOCATION",
-    "STATUS_ERR_INVALID_ARGUMENT",
-    "STATUS_ERR_INVALID_ATTRIBUTE_VALUE",
-    "STATUS_ERR_INVALID_SOP_INSTANCE",
-    "STATUS_ERR_MISSING_ATTRIBUTE",
-    "STATUS_ERR_MISSING_ATTRIBUTE_VALUE",
-    "STATUS_ERR_MISTYPED_ARGUMENT",
-    "STATUS_ERR_NO_SUCH_ARGUMENT",
-    "STATUS_ERR_NO_SUCH_ATTRIBUTE",
-    "STATUS_ERR_NO_SUCH_EVENT_TYPE",
-    "STATUS_ERR_NO_SUCH_SOP_INSTANCE",
-    "STATUS_ERR_NO_SUCH_SOP_CLASS",
-    "STATUS_ERR_PROCESSING_FAILURE",
-    "STATUS_ERR_RESOURCE_LIMITATION",
-    "STATUS_ERR_UNRECOGNIZED_OPERATION",
-    "STATUS_ERR_NO_SUCH_ACTION_TYPE",
-    "STATUS_ERR_NOT_AUTHORIZED",
-]
+try:
+    from scapy.layers.inet import TCP
+except Exception as exc:
+    TCP = None
+    logging.getLogger(__name__).debug("Scapy TCP layer unavailable: %s", exc)
+from scapy.volatile import RandInt, RandNum, RandShort, RandString
 
 log = logging.getLogger("scapy.contrib.dicom")
+log_dicom = log
 
 # Constants
 
@@ -303,14 +128,17 @@ JPEG_2000_UID = "1.2.840.10008.1.2.4.91"
 # RLE Lossless (PS3.5 A.4.2)
 RLE_LOSSLESS_UID = "1.2.840.10008.1.2.5"
 
-# High-Throughput JPEG 2000 Lossless (HTJP2K) (PS3.5 A.4.7)
+# High-Throughput JPEG 2000 Lossless (HTJP2K / HTJ2K) (PS3.5 A.4.7)
 HTJP2K_LOSSLESS_UID = "1.2.840.10008.1.2.4.201"
+HTJ2K_LOSSLESS_UID = HTJP2K_LOSSLESS_UID
 
-# High-Throughput JPEG 2000 with RPCL (HTJP2K-RPL) (PS3.5 A.4.7)
+# High-Throughput JPEG 2000 with RPCL (HTJP2K-RPL / HTJ2K-RPCL) (PS3.5 A.4.7)
 HTJP2K_LOSSLESS_RPCL_UID = "1.2.840.10008.1.2.4.202"
+HTJ2K_LOSSLESS_RPCL_UID = HTJP2K_LOSSLESS_RPCL_UID
 
-# High-Throughput JPEG 2000 (HTJP2K) (PS3.5 A.4.7)
+# High-Throughput JPEG 2000 (HTJP2K / HTJ2K) (PS3.5 A.4.7)
 HTJP2K_UID = "1.2.840.10008.1.2.4.203"
+HTJ2K_UID = HTJP2K_UID
 
 # SOP Class UIDs (PS3.4 - commonly used)
 VERIFICATION_SOP_CLASS_UID = "1.2.840.10008.1.1"
@@ -330,6 +158,8 @@ STORAGE_COMMITMENT_SOP_INSTANCE_UID = "1.2.840.10008.1.20.1.1"
 MR_IMAGE_STORAGE_SOP_CLASS_UID = "1.2.840.10008.5.1.4.1.1.4"
 SECONDARY_CAPTURE_SOP_CLASS_UID = "1.2.840.10008.5.1.4.1.1.7"
 IMPLEMENTATION_CLASS_UID = "1.2.3.4.5.6.7.8.9"
+# UUID derived UID (PS3.5 B.2) of uuid5(NAMESPACE_URL, "https://scapy.net/")
+DICOM_IMPLEMENTATION_CLASS_UID = "2.25.215909175953424803731768305582361092425"
 
 
 # PDU Type Definitions (PS3.8 Section 9.3.1)
@@ -452,6 +282,51 @@ STATUS_ERR_UNRECOGNIZED_OPERATION = 0x0211   # C.5.23
 STATUS_ERR_NO_SUCH_ACTION_TYPE = 0x0123      # C.5.24
 STATUS_ERR_NOT_AUTHORIZED = 0x0124           # C.5.25
 
+DATA_SET_TYPES = {
+    0x0000: "Data Set Present",
+    0x0001: "Data Set Present",
+    0x0101: "No Data Set",
+}
+
+DIMSE_STATUS_CODES = {
+    STATUS_SUCCESS: "Success",
+    0x0001: "Requested optional Attributes are not supported",
+    STATUS_ERR_NO_SUCH_ATTRIBUTE: "No such attribute",
+    STATUS_ERR_INVALID_ATTRIBUTE_VALUE: "Invalid attribute value",
+    STATUS_WARNING_ATTRIBUTE_LIST: "Attribute list error",
+    STATUS_ERR_PROCESSING_FAILURE: "Processing failure",
+    STATUS_ERR_DUPLICATE_SOP_INSTANCE: "Duplicate SOP instance",
+    STATUS_ERR_NO_SUCH_SOP_INSTANCE: "No such object instance",
+    STATUS_ERR_NO_SUCH_EVENT_TYPE: "No such event type",
+    STATUS_ERR_NO_SUCH_ARGUMENT: "No such argument",
+    STATUS_ERR_INVALID_ARGUMENT: "Invalid argument value",
+    STATUS_WARNING_ATTR_OUT_OF_RANGE: "Attribute Value Out of Range",
+    STATUS_ERR_INVALID_SOP_INSTANCE: "Invalid object instance",
+    STATUS_ERR_NO_SUCH_SOP_CLASS: "No such SOP class",
+    STATUS_ERR_CLASS_INSTANCE_CONFLICT: "Class-instance conflict",
+    STATUS_ERR_MISSING_ATTRIBUTE: "Missing attribute",
+    STATUS_ERR_MISSING_ATTRIBUTE_VALUE: "Missing attribute value",
+    STATUS_ERR_SOP_CLASS_NOT_SUPPORTED: "SOP class not supported",
+    STATUS_ERR_NO_SUCH_ACTION_TYPE: "No such action type",
+    STATUS_ERR_NOT_AUTHORIZED: "Refused: Not authorized",
+    STATUS_ERR_DUPLICATE_INVOCATION: "Duplicate invocation",
+    STATUS_ERR_UNRECOGNIZED_OPERATION: "Unrecognized operation",
+    STATUS_ERR_MISTYPED_ARGUMENT: "Mistyped argument",
+    STATUS_ERR_RESOURCE_LIMITATION: "Resource limitation",
+    0xA700: "Refused: Out of Resources",
+    0xA701: "Refused: Out of Resources - Unable to calculate number of matches",
+    0xA702: "Refused: Out of Resources - Unable to perform sub-operations",
+    0xA801: "Refused: Move Destination unknown",
+    0xA900: "Error: Data Set does not match SOP Class",
+    0xB000: "Warning: Coercion of Data Elements",
+    0xB006: "Warning: Elements Discarded",
+    0xB007: "Warning: Data Set does not match SOP Class",
+    0xC000: "Error: Cannot understand",
+    STATUS_CANCEL: "Cancel: Matching terminated due to Cancel request",
+    STATUS_PENDING: "Pending: Matches are continuing",
+    STATUS_PENDING_WARNINGS: "Pending: Matches are continuing - Warning",
+}
+
 
 
 # Utility Functions
@@ -510,23 +385,23 @@ class DICOMAETitleField(StrFixedLenField):
         # type: (str, bytes) -> None
         super(DICOMAETitleField, self).__init__(name, default, length=16)
 
-    def i2m(self, pkt, val):
+    def i2m(self, pkt, x):
         # type: (Optional[Packet], Any) -> bytes
-        if val is None:
-            val = b""
-        if isinstance(val, str):
-            val = val.encode("ascii")
-        return val.ljust(16, b" ")[:16]
+        if x is None:
+            x = b""
+        if isinstance(x, str):
+            x = x.encode("ascii")
+        return x.ljust(16, b" ")[:16]
 
-    def m2i(self, pkt, val):
+    def m2i(self, pkt, x):
         # type: (Optional[Packet], bytes) -> bytes
-        return val
+        return x
 
-    def i2repr(self, pkt, val):
+    def i2repr(self, pkt, v):
         # type: (Optional[Packet], Any) -> str
-        if isinstance(val, bytes):
-            return val.decode("ascii", errors="replace").rstrip()
-        return str(val).rstrip()
+        if isinstance(v, bytes):
+            return v.decode("ascii", errors="replace").rstrip()
+        return str(v).rstrip()
 
 
 
@@ -547,15 +422,11 @@ class DICOMGenericItem(Packet):
             "data", b"",
             length_from=lambda pkt: (
                 pkt.underlayer.length
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else len(pkt.data)
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
 
 
@@ -632,18 +503,14 @@ class DICOMApplicationContext(Packet):
     name = "DICOM Application Context"
     fields_desc = [
         StrLenField(
-            "uid", _uid_to_bytes(APP_CONTEXT_UID),
+            "uid", _uid_to_bytes_raw(APP_CONTEXT_UID),
             length_from=lambda pkt: (
                 pkt.underlayer.length
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else len(pkt.uid)
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -669,15 +536,11 @@ class DICOMAbstractSyntax(Packet):
             "uid", b"",
             length_from=lambda pkt: (
                 pkt.underlayer.length
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else len(pkt.uid)
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -700,18 +563,14 @@ class DICOMTransferSyntax(Packet):
     name = "DICOM Transfer Syntax"
     fields_desc = [
         StrLenField(
-            "uid", _uid_to_bytes(DEFAULT_TRANSFER_SYNTAX_UID),
+            "uid", _uid_to_bytes_raw(DEFAULT_TRANSFER_SYNTAX_UID),
             length_from=lambda pkt: (
                 pkt.underlayer.length
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else len(pkt.uid)
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -744,15 +603,11 @@ class DICOMPresentationContextRQ(Packet):
             max_count=64,
             length_from=lambda pkt: (
                 pkt.underlayer.length - 4
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else 0
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -793,15 +648,11 @@ class DICOMPresentationContextAC(Packet):
             max_count=8,
             length_from=lambda pkt: (
                 pkt.underlayer.length - 4
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else 0
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -831,10 +682,6 @@ class DICOMMaximumLength(Packet):
         IntField("max_pdu_length", 16384),
     ]
 
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
-
     def mysummary(self):
         # type: () -> str
         if self.max_pdu_length == 0:
@@ -860,15 +707,11 @@ class DICOMImplementationClassUID(Packet):
             "uid", b"",
             length_from=lambda pkt: (
                 pkt.underlayer.length
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else len(pkt.uid)
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -886,27 +729,43 @@ class DICOMImplementationVersionName(Packet):
 
     Per PS3.7 D.3.3.2 Tables D.3-3 and D.3-4:
     Optional identification of implementation version (1-16 characters).
+    Accepts both ``implementation_version_name`` and ``version_name`` so C-SCARE
+    and upstream ``scapy.contrib.dicom`` callers can use either attribute name.
     """
 
     name = "DICOM Implementation Version Name"
     fields_desc = [
         StrLenField(
-            "name", b"",
+            "implementation_version_name", b"",
             length_from=lambda pkt: (
                 pkt.underlayer.length
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
-                else len(pkt.name)
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
+                else len(pkt.implementation_version_name)
             )
         ),
     ]
 
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
+    def __init__(self, _pkt=b"", post_transform=None, _internal=0,
+                 _underlayer=None, **fields):
+        if "version_name" in fields and "implementation_version_name" not in fields:
+            fields["implementation_version_name"] = fields.pop("version_name")
+        super(DICOMImplementationVersionName, self).__init__(
+            _pkt, post_transform=post_transform, _internal=_internal,
+            _underlayer=_underlayer, **fields)
+
+    @property
+    def version_name(self):
+        # type: () -> bytes
+        return self.implementation_version_name
+
+    @version_name.setter
+    def version_name(self, value):
+        # type: (bytes) -> None
+        self.implementation_version_name = value
 
     def mysummary(self):
         # type: () -> str
-        name_str = self.name.decode("ascii", errors="replace").rstrip("\x00")
+        name_str = plain_str(self.implementation_version_name).rstrip("\x00")
         return f"ImplVersion {name_str}"
 
 
@@ -928,10 +787,6 @@ class DICOMAsyncOperationsWindow(Packet):
         ShortField("max_ops_invoked", 1),
         ShortField("max_ops_performed", 1),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -959,10 +814,6 @@ class DICOMSCPSCURoleSelection(Packet):
         ByteField("scp_role", 0),  # 0=non-support, 1=support
     ]
 
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
-
     def mysummary(self):
         # type: () -> str
         return f"RoleSelection SCU={self.scu_role} SCP={self.scp_role}"
@@ -989,14 +840,10 @@ class DICOMSOPClassExtendedNegotiation(Packet):
         StrLenField("service_class_application_information", b"",
                     length_from=lambda pkt: (
                         pkt.underlayer.length - 2 - pkt.sop_class_uid_length
-                        if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                        if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                         else 0
                     )),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -1034,10 +881,6 @@ class DICOMSOPClassCommonExtendedNegotiation(Packet):
         StrLenField("related_sop_class_uids", b"",
                     length_from=lambda pkt: pkt.related_sop_class_uid_length),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -1085,10 +928,6 @@ class DICOMUserIdentity(Packet):
                     length_from=lambda pkt: pkt.secondary_field_length or 0),
     ]
 
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
-
     def mysummary(self):
         # type: () -> str
         return self.sprintf("UserIdentity %user_identity_type%")
@@ -1113,10 +952,6 @@ class DICOMUserIdentityResponse(Packet):
         StrLenField("server_response", b"",
                     length_from=lambda pkt: pkt.response_length),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -1144,18 +979,14 @@ class DICOMUserInformation(Packet):
         PacketListField(
             "sub_items", [],
             DICOMVariableItem,
-            max_count=32,
+            max_count=256,
             length_from=lambda pkt: (
                 pkt.underlayer.length
-                if pkt.underlayer and hasattr(pkt.underlayer, 'length')
+                if pkt.underlayer and hasattr(pkt.underlayer, 'length') and pkt.underlayer.length
                 else 0
             )
         ),
     ]
-
-    def extract_padding(self, s):
-        # type: (bytes) -> Tuple[bytes, bytes]
-        return b"", s
 
     def mysummary(self):
         # type: () -> str
@@ -1192,8 +1023,8 @@ bind_layers(DICOMVariableItem, DICOMGenericItem)
 # ``variable_items`` -> (User Information) ``sub_items``. Reading them is the
 # same walk every time: filter by item_type, guard the bound layer, decode the
 # null-padded UID. These helpers centralise that idiom so the many
-# ``_parse_*`` (DICOMSession) and ``parse_*`` (c_scare.responders) readers stay
-# thin instead of re-implementing the loop.
+# Higher-level association readers stay thin instead of re-implementing the
+# nested item walk.
 # -------------------------------------------------------------------------
 
 def decode_uid(value):
@@ -1263,6 +1094,18 @@ class DICOM(Packet):
         if self.length is not None:
             return s[:self.length], s[self.length:]
         return s, b""
+
+    @classmethod
+    def tcp_reassemble(cls, data, metadata, session):
+        # type: (bytes, Dict[str, Any], Dict[str, Any]) -> Optional[Packet]
+        if len(data) < 6:
+            return None
+        if data[0] not in PDU_TYPES:
+            return cls(data)
+        length = struct.unpack("!I", data[2:6])[0] + 6
+        if len(data) >= length:
+            return cls(data)
+        return None
 
     def mysummary(self):
         # type: () -> str
@@ -1434,7 +1277,7 @@ class A_ASSOCIATE_RJ(Packet):
         3: "DICOM UL service-provider (Presentation related function)",
     }
 
-    # Reason/Diagnostic codes depend on Source field value
+    # Reason/Diagnostic codes depend on Source field value (PS3.8 Table 9-21)
     REASON_USER = {
         1: "no-reason-given",
         2: "application-context-name-not-supported",
@@ -1453,11 +1296,18 @@ class A_ASSOCIATE_RJ(Packet):
         2: "local-limit-exceeded",
     }
 
+    REASON_CODES = {
+        1: REASON_USER,
+        2: REASON_ACSE,
+        3: REASON_PRESENTATION,
+    }
+
     fields_desc = [
         ByteField("reserved1", 0),
         ByteEnumField("result", 1, RESULT_CODES),
         ByteEnumField("source", 1, SOURCE_CODES),
-        ByteField("reason_diag", 1),
+        MultiEnumField("reason_diag", 1, REASON_CODES,
+                       depends_on=lambda pkt: pkt.source, fmt="B"),
     ]
 
     def mysummary(self):
@@ -1499,6 +1349,23 @@ class P_DATA_TF(Packet):
     def mysummary(self):
         # type: () -> str
         return f"P-DATA-TF ({len(self.pdv_items)} PDVs)"
+
+    def answers(self, other):
+        # type: (Packet) -> bool
+        # A DIMSE response carries the Message ID (0000,0110) of its request
+        # in Message ID Being Responded To (0000,0120)
+        if not isinstance(other, P_DATA_TF):
+            return False
+        requests = [
+            (pdv.context_id, _dimse_us_element(pdv.data, 0x0110))
+            for pdv in other.pdv_items if pdv.is_command
+        ]
+        for pdv in self.pdv_items:
+            message_id = _dimse_us_element(pdv.data, 0x0120)
+            if (pdv.is_command and message_id is not None and
+                    (pdv.context_id, message_id) in requests):
+                return True
+        return False
 
 
 
@@ -1580,11 +1447,16 @@ class A_ABORT(Packet):
         6: "invalid-PDU-parameter-value",
     }
 
+    REASON_CODES = {
+        2: REASON_PROVIDER,
+    }
+
     fields_desc = [
         ByteField("reserved1", 0),
         ByteField("reserved2", 0),
         ByteEnumField("source", 0, SOURCE_CODES),
-        ByteField("reason_diag", 0),
+        MultiEnumField("reason_diag", 0, REASON_CODES,
+                       depends_on=lambda pkt: pkt.source, fmt="B"),
     ]
 
     def mysummary(self):
@@ -1596,10 +1468,11 @@ class A_ABORT(Packet):
 # TCP Port and PDU Type Bindings (PS3.8 Section 9.1)
 
 
-bind_layers(TCP, DICOM, dport=DICOM_PORT)
-bind_layers(TCP, DICOM, sport=DICOM_PORT)
-bind_layers(TCP, DICOM, dport=DICOM_PORT_ALT)
-bind_layers(TCP, DICOM, sport=DICOM_PORT_ALT)
+if TCP is not None:
+    bind_layers(TCP, DICOM, dport=DICOM_PORT)
+    bind_layers(TCP, DICOM, sport=DICOM_PORT)
+    bind_layers(TCP, DICOM, dport=DICOM_PORT_ALT)
+    bind_layers(TCP, DICOM, sport=DICOM_PORT_ALT)
 
 bind_layers(DICOM, A_ASSOCIATE_RQ, pdu_type=0x01)
 bind_layers(DICOM, A_ASSOCIATE_AC, pdu_type=0x02)
@@ -1608,109 +1481,6 @@ bind_layers(DICOM, P_DATA_TF, pdu_type=0x04)
 bind_layers(DICOM, A_RELEASE_RQ, pdu_type=0x05)
 bind_layers(DICOM, A_RELEASE_RP, pdu_type=0x06)
 bind_layers(DICOM, A_ABORT, pdu_type=0x07)
-
-
-# -------------------------------------------------------------------------
-# DICOM Upper Layer transport socket (PS3.8 Section 9.1)
-#
-# The reusable transport primitive of this layer. Everything above is pure
-# wire format (declarative Packet classes); this is the one place that frames
-# a TCP stream into DICOM PDUs. Higher-level consumers - the SCU client
-# (c_scare.client.DICOMSession), the rogue SCP (c_scare.server.RawSCP),
-# fuzzers and scanners - all share this instead of re-rolling PDU I/O.
-# -------------------------------------------------------------------------
-
-#: Fixed size of the DICOM UL PDU header: PDU-type(1) + reserved(1) + length(4).
-PDU_HEADER_LEN = 6
-
-
-def read_dul_pdu(sock, timeout=None):
-    # type: (socket.socket, Optional[float]) -> bytes
-    """Read exactly one DICOM Upper Layer PDU from a connected stream socket.
-
-    Frames the stream per PS3.8 Section 9.3.1: read the fixed 6-byte header,
-    take the big-endian PDU-length, then read exactly that many body bytes.
-    Returns the complete PDU (header + body), or ``b""`` on a clean EOF before
-    the header or on timeout. A peer that truncates mid-body yields the partial
-    PDU read so far, so callers can still inspect a malformed/short PDU.
-
-    This is the single PDU-boundary primitive shared by :class:`DICOMSocket`
-    and ``server.RawSCP`` so neither re-implements framing.
-    """
-    try:
-        if timeout is not None:
-            sock.settimeout(timeout)
-        header = b""
-        while len(header) < PDU_HEADER_LEN:
-            chunk = sock.recv(PDU_HEADER_LEN - len(header))
-            if not chunk:
-                return b""
-            header += chunk
-        length = struct.unpack("!I", header[2:6])[0]
-        body = b""
-        while len(body) < length:
-            chunk = sock.recv(min(65536, length - len(body)))
-            if not chunk:
-                break  # peer truncated the PDU; hand back what we have
-            body += chunk
-        return header + body
-    except socket.timeout:
-        return b""
-    except OSError:
-        return b""
-
-
-class DICOMSocket(StreamSocket):
-    """Reusable DICOM Upper Layer transport (PS3.8).
-
-    A thin :class:`~scapy.supersocket.StreamSocket` subclass that frames a
-    connected TCP stream into DICOM PDUs. It is the transport *primitive* of
-    the layer: it knows about PDU boundaries and the :class:`DICOM` dissector,
-    and nothing about association negotiation, presentation contexts, or DIMSE.
-    Those concerns live in higher-level consumers (e.g.
-    ``c_scare.client.DICOMSession``, fuzzers, scanners), which share this one
-    socket rather than re-rolling PDU I/O::
-
-        sock = DICOMSocket.connect("127.0.0.1", 11112)
-        sock.send(DICOM() / A_ASSOCIATE_RQ(...))   # send a parsed PDU
-        ac = sock.recv()                            # receive a parsed DICOM PDU
-        raw = sock.recv_pdu()                       # ... or the raw PDU bytes
-        sock.close()
-
-    :meth:`recv` (inherited) returns a parsed ``DICOM`` packet, choosing the
-    concrete PDU via the layer bindings above. :meth:`recv_pdu` returns the raw
-    PDU bytes (for fuzzing / byte-level inspection). :meth:`send` (inherited)
-    accepts a Scapy ``Packet``; :meth:`send_raw` accepts raw ``bytes`` for
-    deliberately malformed PDUs.
-    """
-
-    desc = "DICOM Upper Layer stream socket"
-
-    def __init__(self, sock, basecls=DICOM):
-        # type: (socket.socket, type) -> None
-        super(DICOMSocket, self).__init__(sock, basecls=basecls)
-
-    @classmethod
-    def connect(cls, host, port=DICOM_PORT, timeout=None, basecls=DICOM):
-        # type: (str, int, Optional[float], type) -> DICOMSocket
-        """Open a TCP connection to ``host:port`` and wrap it as a DICOMSocket."""
-        sock = socket.create_connection((host, port), timeout=timeout)
-        return cls(sock, basecls=basecls)
-
-    def recv_pdu(self, timeout=None):
-        # type: (Optional[float]) -> bytes
-        """Read one whole PDU as raw bytes (header + body), honouring framing.
-
-        Use this for byte-level work (fuzzing, inspection); use :meth:`recv` for
-        a parsed packet. Don't mix the two on one socket - :meth:`recv` keeps
-        its own peek buffer.
-        """
-        return read_dul_pdu(self.ins, timeout=timeout)
-
-    def send_raw(self, data):
-        # type: (bytes) -> None
-        """Send raw bytes verbatim (e.g. a hand-crafted / malformed PDU)."""
-        self.outs.sendall(data)
 
 
 
@@ -1738,57 +1508,61 @@ class DICOMElementField(Field):
 
     def addfield(self, pkt, s, val):
         # type: (Optional[Packet], bytes, Any) -> bytes
+        # None omits the element (optional or automatically computed)
         if val is None:
-            val = b""
-        if isinstance(val, str):
-            val = val.encode("ascii")
+            return s
+        val = self.i2m(pkt, val)
         hdr = struct.pack("<HHI", self.tag_group, self.tag_elem, len(val))
         return s + hdr + val
 
     def getfield(self, pkt, s):
-        # type: (Optional[Packet], bytes) -> Tuple[bytes, bytes]
+        # type: (Optional[Packet], bytes) -> Tuple[bytes, Any]
         if len(s) < 8:
-            return s, b""
+            return s, None
         tag_g, tag_e, length = struct.unpack("<HHI", s[:8])
+        # Another tag means that this optional element is absent
+        if (tag_g, tag_e) != (self.tag_group, self.tag_elem):
+            return s, None
         if len(s) < 8 + length:
             raise Scapy_Exception(
-                f"Not enough bytes for DICOM element: expected {length}, "
-                f"got {len(s) - 8}"
+                f"Not enough bytes to decode DICOM element value: "
+                f"expected {length} bytes, only {len(s) - 8} available"
             )
-        value = s[8:8 + length]
-        return s[8 + length:], value
+        return s[8 + length:], self.m2i(pkt, s[8:8 + length])
 
-    def i2repr(self, pkt, val):
+    def i2m(self, pkt, val):
+        # type: (Optional[Packet], Any) -> bytes
+        if isinstance(val, str):
+            return val.encode("ascii")
+        return val
+
+    def i2repr(self, pkt, x):
         # type: (Optional[Packet], Any) -> str
-        if isinstance(val, bytes):
+        if isinstance(x, bytes):
             try:
-                return val.decode("ascii").rstrip("\x00")
+                return x.decode("ascii").rstrip("\x00")
             except UnicodeDecodeError:
-                return val.hex()
-        return repr(val)
+                return x.hex()
+        return repr(x)
 
     def randval(self):
-        # type: () -> RandString
+        # type: () -> Any
         return RandString(8)
 
 
 class DICOMUIDField(DICOMElementField):
     """DICOM UID element field with automatic even-length padding."""
 
-    def addfield(self, pkt, s, val):
-        # type: (Optional[Packet], bytes, Any) -> bytes
-        val = _uid_to_bytes(val) if val else b""
-        return DICOMElementField.addfield(self, pkt, s, val)
+    def i2m(self, pkt, val):
+        # type: (Optional[Packet], Any) -> bytes
+        return _uid_to_bytes(val) if val else b""
 
-    def i2repr(self, pkt, val):
+    def i2repr(self, pkt, x):
         # type: (Optional[Packet], Any) -> str
-        if isinstance(val, bytes):
-            return val.decode("ascii", errors="replace").rstrip("\x00")
-        return str(val)
+        return plain_str(x).rstrip("\x00")
 
     def randval(self):
         # type: () -> str
-        from scapy.volatile import RandNum
         return "1.2.3.%d.%d.%d" % (
             RandNum(1, 99999)._fix(),
             RandNum(1, 99999)._fix(),
@@ -1796,24 +1570,32 @@ class DICOMUIDField(DICOMElementField):
         )
 
 
+class DICOMUIDFieldRaw(DICOMElementField):
+    """DICOM UID element field without automatic padding."""
+
+    def i2m(self, pkt, val):
+        # type: (Optional[Packet], Any) -> bytes
+        return _uid_to_bytes_raw(val) if val else b""
+
+
 class DICOMUSField(DICOMElementField):
     """DICOM Unsigned Short (US) element field."""
 
-    def addfield(self, pkt, s, val):
-        # type: (Optional[Packet], bytes, int) -> bytes
-        val_bytes = struct.pack("<H", val)
-        return DICOMElementField.addfield(self, pkt, s, val_bytes)
+    def i2m(self, pkt, val):
+        # type: (Optional[Packet], Any) -> bytes
+        return struct.pack("<H", val)
 
-    def getfield(self, pkt, s):
-        # type: (Optional[Packet], bytes) -> Tuple[bytes, int]
-        remain, val_bytes = DICOMElementField.getfield(self, pkt, s)
-        if len(val_bytes) >= 2:
-            return remain, struct.unpack("<H", val_bytes[:2])[0]
-        return remain, 0
+    def m2i(self, pkt, val):
+        # type: (Optional[Packet], bytes) -> int
+        if len(val) >= 2:
+            return struct.unpack("<H", val[:2])[0]
+        return 0
 
-    def i2repr(self, pkt, val):
+    def i2repr(self, pkt, x):
         # type: (Optional[Packet], Any) -> str
-        return "0x%04X" % val
+        if x is None:
+            return repr(x)
+        return "0x%04X" % x
 
     def randval(self):
         # type: () -> RandShort
@@ -1823,17 +1605,15 @@ class DICOMUSField(DICOMElementField):
 class DICOMULField(DICOMElementField):
     """DICOM Unsigned Long (UL) element field."""
 
-    def addfield(self, pkt, s, val):
-        # type: (Optional[Packet], bytes, int) -> bytes
-        val_bytes = struct.pack("<I", val)
-        return DICOMElementField.addfield(self, pkt, s, val_bytes)
+    def i2m(self, pkt, val):
+        # type: (Optional[Packet], Any) -> bytes
+        return struct.pack("<I", val)
 
-    def getfield(self, pkt, s):
-        # type: (Optional[Packet], bytes) -> Tuple[bytes, int]
-        remain, val_bytes = DICOMElementField.getfield(self, pkt, s)
-        if len(val_bytes) >= 4:
-            return remain, struct.unpack("<I", val_bytes[:4])[0]
-        return remain, 0
+    def m2i(self, pkt, val):
+        # type: (Optional[Packet], bytes) -> int
+        if len(val) >= 4:
+            return struct.unpack("<I", val[:4])[0]
+        return 0
 
     def randval(self):
         # type: () -> RandInt
@@ -1843,59 +1623,53 @@ class DICOMULField(DICOMElementField):
 class DICOMAEDIMSEField(DICOMElementField):
     """DICOM AE element field for DIMSE - 16 bytes, space-padded."""
 
-    def addfield(self, pkt, s, val):
-        # type: (Optional[Packet], bytes, Any) -> bytes
-        if val is None:
-            val = b""
+    def i2m(self, pkt, val):
+        # type: (Optional[Packet], Any) -> bytes
         if isinstance(val, str):
             val = val.encode("ascii")
-        val = val.ljust(16, b" ")[:16]
-        return DICOMElementField.addfield(self, pkt, s, val)
+        return val.ljust(16, b" ")[:16]
 
-    def i2repr(self, pkt, val):
+    def i2repr(self, pkt, x):
         # type: (Optional[Packet], Any) -> str
-        if isinstance(val, bytes):
-            return val.decode("ascii", errors="replace").strip()
-        return str(val).strip()
+        if isinstance(x, bytes):
+            return x.decode("ascii", errors="replace").strip()
+        return str(x).strip()
 
 
 class DICOMATField(DICOMElementField):
-    """DICOM Attribute Tag (AT) element field for N-GET Attribute Identifier List."""
+    """DICOM Attribute Tag (AT) element field: a list of (group, element) or int tags."""
 
-    # This field holds a list, so set islist=True to fix Scapy packet iteration
-    # when the list is empty (empty SetGen yields nothing, breaking do_build)
-    islist = True
+    # The list is a single value, not a set of values to iterate on
+    islist = 1
 
-    def addfield(self, pkt, s, val):
-        # type: (Optional[Packet], bytes, Any) -> bytes
-        if val is None:
-            val = []
+    def i2m(self, pkt, val):
+        # type: (Optional[Packet], Any) -> bytes
         if not isinstance(val, (list, tuple)):
             val = [val]
-        # Each tag is 4 bytes (group + element)
         val_bytes = b""
         for tag in val:
             if isinstance(tag, tuple) and len(tag) == 2:
                 val_bytes += struct.pack("<HH", tag[0], tag[1])
             elif isinstance(tag, int):
                 val_bytes += struct.pack("<HH", (tag >> 16) & 0xFFFF, tag & 0xFFFF)
-        return DICOMElementField.addfield(self, pkt, s, val_bytes)
+        return val_bytes
 
-    def getfield(self, pkt, s):
-        # type: (Optional[Packet], bytes) -> Tuple[bytes, list]
-        remain, val_bytes = DICOMElementField.getfield(self, pkt, s)
-        tags = []
-        offset = 0
-        while offset + 4 <= len(val_bytes):
-            group, elem = struct.unpack("<HH", val_bytes[offset:offset + 4])
-            tags.append((group, elem))
-            offset += 4
-        return remain, tags
+    def m2i(self, pkt, val):
+        # type: (Optional[Packet], bytes) -> List[Tuple[int, int]]
+        return [
+            struct.unpack("<HH", val[i:i + 4])
+            for i in range(0, len(val) - 3, 4)
+        ]
 
     def randval(self):
-        # type: () -> list
-        # Return empty list as default random value for attribute identifier list
+        # type: () -> List[Tuple[int, int]]
         return []
+
+
+def _dimse_us_element(dimse_bytes, tag_elem):
+    # type: (bytes, int) -> Optional[int]
+    """Extract a US element of the command group from DIMSE command bytes."""
+    return parse_dimse_command_us(dimse_bytes, 0x0000, tag_elem)
 
 
 
@@ -1913,13 +1687,27 @@ class DIMSEPacket(Packet):
 
     GROUP_LENGTH_ELEMENT_SIZE = 12  # Tag (4) + Length (4) + Value (4)
 
+    fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
+    ]
+
+    @classmethod
+    def dispatch_hook(cls, _pkt=None, *args, **kargs):
+        # type: (Optional[bytes], *Any, **Any) -> Type[Packet]
+        if cls is DIMSEPacket and _pkt:
+            command_field = _dimse_us_element(_pkt, 0x0100)
+            for command_cls in cls.__subclasses__():
+                for f in command_cls.fields_desc:
+                    if f.name == "command_field" and f.default == command_field:
+                        return command_cls
+        return cls
+
     def post_build(self, pkt, pay):
         # type: (bytes, bytes) -> bytes
-        """Prepend Command Group Length element."""
-        group_len = len(pkt)
-        header = struct.pack("<HHI", 0x0000, 0x0000, 4)  # Tag + VL
-        header += struct.pack("<I", group_len)  # Value
-        return header + pkt + pay
+        """Prepend Command Group Length element when not explicitly set."""
+        if self.command_group_length is None:
+            pkt = struct.pack("<HHII", 0x0000, 0x0000, 4, len(pkt)) + pkt
+        return pkt + pay
 
 
 
@@ -1935,6 +1723,7 @@ class C_ECHO_RQ(DIMSEPacket):
 
     name = "C-ECHO-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       VERIFICATION_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x0030, 0x0000, 0x0100),
@@ -1948,7 +1737,7 @@ class C_ECHO_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class C_ECHO_RSP(DIMSEPacket):
@@ -1960,12 +1749,15 @@ class C_ECHO_RSP(DIMSEPacket):
 
     name = "C-ECHO-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       VERIFICATION_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8030, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
     ]
 
     def mysummary(self):
@@ -1974,7 +1766,7 @@ class C_ECHO_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -1992,6 +1784,7 @@ class C_STORE_RQ(DIMSEPacket):
 
     name = "C-STORE-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       CT_IMAGE_STORAGE_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x0001, 0x0000, 0x0100),
@@ -2000,16 +1793,9 @@ class C_STORE_RQ(DIMSEPacket):
         DICOMUSField("data_set_type", 0x0000, 0x0000, 0x0800),
         DICOMUIDField("affected_sop_instance_uid",
                       "1.2.3.4.5.6.7.8.9", 0x0000, 0x1000),
-        # Optional: Move Originator fields (used in C-MOVE sub-operations)
-        # Note: Use getfieldval() to avoid recursion in ConditionalField evaluation
-        ConditionalField(
-            DICOMAEDIMSEField("move_originator_ae_title", b"", 0x0000, 0x1030),
-            lambda pkt: pkt.fields.get("move_originator_ae_title") not in (None, b"", b" " * 16)
-        ),
-        ConditionalField(
-            DICOMUSField("move_originator_message_id", 0, 0x0000, 0x1031),
-            lambda pkt: pkt.fields.get("move_originator_message_id") not in (None, 0)
-        ),
+        # Only present in the C-STORE sub-operations of a C-MOVE
+        DICOMAEDIMSEField("move_originator_ae_title", None, 0x0000, 0x1030),
+        DICOMUSField("move_originator_message_id", None, 0x0000, 0x1031),
     ]
 
     def mysummary(self):
@@ -2018,7 +1804,7 @@ class C_STORE_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class C_STORE_RSP(DIMSEPacket):
@@ -2030,12 +1816,16 @@ class C_STORE_RSP(DIMSEPacket):
 
     name = "C-STORE-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       CT_IMAGE_STORAGE_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8001, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMATField("offending_element", None, 0x0000, 0x0901),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUIDField("affected_sop_instance_uid",
                       "1.2.3.4.5.6.7.8.9", 0x0000, 0x1000),
     ]
@@ -2046,7 +1836,7 @@ class C_STORE_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2064,6 +1854,7 @@ class C_FIND_RQ(DIMSEPacket):
 
     name = "C-FIND-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       PATIENT_ROOT_QR_FIND_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x0020, 0x0000, 0x0100),
@@ -2078,7 +1869,7 @@ class C_FIND_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class C_FIND_RSP(DIMSEPacket):
@@ -2090,12 +1881,16 @@ class C_FIND_RSP(DIMSEPacket):
 
     name = "C-FIND-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       PATIENT_ROOT_QR_FIND_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8020, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMATField("offending_element", None, 0x0000, 0x0901),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
     ]
 
     def mysummary(self):
@@ -2104,7 +1899,7 @@ class C_FIND_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2122,6 +1917,7 @@ class C_GET_RQ(DIMSEPacket):
 
     name = "C-GET-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       PATIENT_ROOT_QR_GET_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x0010, 0x0000, 0x0100),
@@ -2136,7 +1932,7 @@ class C_GET_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class C_GET_RSP(DIMSEPacket):
@@ -2148,12 +1944,16 @@ class C_GET_RSP(DIMSEPacket):
 
     name = "C-GET-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       PATIENT_ROOT_QR_GET_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8010, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMATField("offending_element", None, 0x0000, 0x0901),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUSField("num_remaining", 0, 0x0000, 0x1020),
         DICOMUSField("num_completed", 0, 0x0000, 0x1021),
         DICOMUSField("num_failed", 0, 0x0000, 0x1022),
@@ -2166,7 +1966,7 @@ class C_GET_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2185,6 +1985,7 @@ class C_MOVE_RQ(DIMSEPacket):
 
     name = "C-MOVE-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       PATIENT_ROOT_QR_MOVE_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x0021, 0x0000, 0x0100),
@@ -2200,7 +2001,7 @@ class C_MOVE_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class C_MOVE_RSP(DIMSEPacket):
@@ -2212,12 +2013,16 @@ class C_MOVE_RSP(DIMSEPacket):
 
     name = "C-MOVE-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid",
                       PATIENT_ROOT_QR_MOVE_SOP_CLASS_UID, 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8021, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMATField("offending_element", None, 0x0000, 0x0901),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUSField("num_remaining", 0, 0x0000, 0x1020),
         DICOMUSField("num_completed", 0, 0x0000, 0x1021),
         DICOMUSField("num_failed", 0, 0x0000, 0x1022),
@@ -2230,7 +2035,7 @@ class C_MOVE_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2245,14 +2050,34 @@ class C_CANCEL_RQ(DIMSEPacket):
 
     Per Tables 9.3-5, 9.3-8, 9.3-11.
     Used to cancel pending C-FIND, C-GET, or C-MOVE operations.
+    Accepts both ``message_id_being_responded_to`` and ``message_id_responded``.
     """
 
     name = "C-CANCEL-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUSField("command_field", 0x0FFF, 0x0000, 0x0100),
         DICOMUSField("message_id_being_responded_to", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
     ]
+
+    def __init__(self, _pkt=b"", post_transform=None, _internal=0,
+                 _underlayer=None, **fields):
+        if "message_id_responded" in fields and "message_id_being_responded_to" not in fields:
+            fields["message_id_being_responded_to"] = fields.pop("message_id_responded")
+        super(C_CANCEL_RQ, self).__init__(
+            _pkt, post_transform=post_transform, _internal=_internal,
+            _underlayer=_underlayer, **fields)
+
+    @property
+    def message_id_responded(self):
+        # type: () -> Optional[int]
+        return self.message_id_being_responded_to
+
+    @message_id_responded.setter
+    def message_id_responded(self, value):
+        # type: (Optional[int]) -> None
+        self.message_id_being_responded_to = value
 
     def mysummary(self):
         # type: () -> str
@@ -2272,6 +2097,7 @@ class N_EVENT_REPORT_RQ(DIMSEPacket):
 
     name = "N-EVENT-REPORT-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x0100, 0x0000, 0x0100),
         DICOMUSField("message_id", 1, 0x0000, 0x0110),
@@ -2286,7 +2112,7 @@ class N_EVENT_REPORT_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class N_EVENT_REPORT_RSP(DIMSEPacket):
@@ -2298,11 +2124,14 @@ class N_EVENT_REPORT_RSP(DIMSEPacket):
 
     name = "N-EVENT-REPORT-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8100, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUIDField("affected_sop_instance_uid", "", 0x0000, 0x1000),
         DICOMUSField("event_type_id", 0, 0x0000, 0x1002),
     ]
@@ -2313,7 +2142,7 @@ class N_EVENT_REPORT_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2331,12 +2160,13 @@ class N_GET_RQ(DIMSEPacket):
 
     name = "N-GET-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("requested_sop_class_uid", "", 0x0000, 0x0003),
         DICOMUSField("command_field", 0x0110, 0x0000, 0x0100),
         DICOMUSField("message_id", 1, 0x0000, 0x0110),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUIDField("requested_sop_instance_uid", "", 0x0000, 0x1001),
-        DICOMATField("attribute_identifier_list", [], 0x0000, 0x1005),
+        DICOMATField("attribute_identifier_list", None, 0x0000, 0x1005),
     ]
 
     def mysummary(self):
@@ -2345,7 +2175,7 @@ class N_GET_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class N_GET_RSP(DIMSEPacket):
@@ -2357,12 +2187,16 @@ class N_GET_RSP(DIMSEPacket):
 
     name = "N-GET-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8110, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUIDField("affected_sop_instance_uid", "", 0x0000, 0x1000),
+        DICOMATField("attribute_identifier_list", None, 0x0000, 0x1005),
     ]
 
     def mysummary(self):
@@ -2371,7 +2205,7 @@ class N_GET_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2389,6 +2223,7 @@ class N_SET_RQ(DIMSEPacket):
 
     name = "N-SET-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("requested_sop_class_uid", "", 0x0000, 0x0003),
         DICOMUSField("command_field", 0x0120, 0x0000, 0x0100),
         DICOMUSField("message_id", 1, 0x0000, 0x0110),
@@ -2402,7 +2237,7 @@ class N_SET_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class N_SET_RSP(DIMSEPacket):
@@ -2414,12 +2249,16 @@ class N_SET_RSP(DIMSEPacket):
 
     name = "N-SET-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8120, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUIDField("affected_sop_instance_uid", "", 0x0000, 0x1000),
+        DICOMATField("attribute_identifier_list", None, 0x0000, 0x1005),
     ]
 
     def mysummary(self):
@@ -2428,7 +2267,7 @@ class N_SET_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2446,6 +2285,7 @@ class N_ACTION_RQ(DIMSEPacket):
 
     name = "N-ACTION-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("requested_sop_class_uid", "", 0x0000, 0x0003),
         DICOMUSField("command_field", 0x0130, 0x0000, 0x0100),
         DICOMUSField("message_id", 1, 0x0000, 0x0110),
@@ -2460,7 +2300,7 @@ class N_ACTION_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class N_ACTION_RSP(DIMSEPacket):
@@ -2472,11 +2312,14 @@ class N_ACTION_RSP(DIMSEPacket):
 
     name = "N-ACTION-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8130, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUIDField("affected_sop_instance_uid", "", 0x0000, 0x1000),
         DICOMUSField("action_type_id", 0, 0x0000, 0x1008),
     ]
@@ -2487,7 +2330,7 @@ class N_ACTION_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2505,6 +2348,7 @@ class N_CREATE_RQ(DIMSEPacket):
 
     name = "N-CREATE-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x0140, 0x0000, 0x0100),
         DICOMUSField("message_id", 1, 0x0000, 0x0110),
@@ -2518,7 +2362,7 @@ class N_CREATE_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class N_CREATE_RSP(DIMSEPacket):
@@ -2530,12 +2374,16 @@ class N_CREATE_RSP(DIMSEPacket):
 
     name = "N-CREATE-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8140, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUIDField("affected_sop_instance_uid", "", 0x0000, 0x1000),
+        DICOMATField("attribute_identifier_list", None, 0x0000, 0x1005),
     ]
 
     def mysummary(self):
@@ -2544,7 +2392,7 @@ class N_CREATE_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2562,6 +2410,7 @@ class N_DELETE_RQ(DIMSEPacket):
 
     name = "N-DELETE-RQ"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("requested_sop_class_uid", "", 0x0000, 0x0003),
         DICOMUSField("command_field", 0x0150, 0x0000, 0x0100),
         DICOMUSField("message_id", 1, 0x0000, 0x0110),
@@ -2575,7 +2424,7 @@ class N_DELETE_RQ(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id)
+        return struct.pack("<H", self.message_id or 0)
 
 
 class N_DELETE_RSP(DIMSEPacket):
@@ -2587,11 +2436,14 @@ class N_DELETE_RSP(DIMSEPacket):
 
     name = "N-DELETE-RSP"
     fields_desc = [
+        DICOMULField("command_group_length", None, 0x0000, 0x0000),
         DICOMUIDField("affected_sop_class_uid", "", 0x0000, 0x0002),
         DICOMUSField("command_field", 0x8150, 0x0000, 0x0100),
         DICOMUSField("message_id_responded", 1, 0x0000, 0x0120),
         DICOMUSField("data_set_type", 0x0101, 0x0000, 0x0800),
         DICOMUSField("status", 0x0000, 0x0000, 0x0900),
+        DICOMElementField("error_comment", None, 0x0000, 0x0902),
+        DICOMUSField("error_id", None, 0x0000, 0x0903),
         DICOMUIDField("affected_sop_instance_uid", "", 0x0000, 0x1000),
     ]
 
@@ -2601,7 +2453,7 @@ class N_DELETE_RSP(DIMSEPacket):
 
     def hashret(self):
         # type: () -> bytes
-        return struct.pack("<H", self.message_id_responded)
+        return struct.pack("<H", self.message_id_responded or 0)
 
     def answers(self, other):
         # type: (Packet) -> int
@@ -2660,6 +2512,27 @@ def parse_dimse_command_field(dimse_bytes):
     return parse_dimse_command_us(dimse_bytes, 0x0000, 0x0100)
 
 
+def dicom_build_p_data_tf(context_id, command, dataset=None, max_pdu_length=16384):
+    # type: (int, Union[Packet, bytes], Optional[bytes], int) -> Iterator[Packet]
+    """Build the P-DATA-TF PDUs of a DIMSE message, one PDV per PDU.
+
+    The command, then the data set, are cut in fragments of an even length
+    that fit in ``max_pdu_length`` (0 means no maximum), see PS3.8 Annex E.
+    """
+    max_pdv_data = max((max_pdu_length - 6) & ~1, 2)
+    for is_command, data in ((1, bytes(command)), (0, dataset)):
+        if data is None:
+            continue
+        step = max_pdv_data if max_pdu_length else max(len(data), 1)
+        for offset in range(0, max(len(data), 1), step):
+            yield DICOM() / P_DATA_TF(pdv_items=[PresentationDataValueItem(
+                context_id=context_id,
+                data=data[offset:offset + step],
+                is_command=is_command,
+                is_last=1 if offset + step >= len(data) else 0,
+            )])
+
+
 def build_user_identity(identity):
     # type: (Any) -> Packet
     """Coerce a user-identity spec into a ``DICOMUserIdentity`` sub-item.
@@ -2694,12 +2567,12 @@ def build_user_identity(identity):
 def build_presentation_context_rq(context_id, abstract_syntax_uid, transfer_syntax_uids):
     # type: (int, str, List[str]) -> Packet
     """Build a Presentation Context RQ item."""
-    abs_uid = _uid_to_bytes(abstract_syntax_uid)
+    abs_uid = _uid_to_bytes_raw(abstract_syntax_uid)
     abs_syn = DICOMVariableItem() / DICOMAbstractSyntax(uid=abs_uid)
 
     sub_items = [abs_syn]
     for ts_uid in transfer_syntax_uids:
-        ts = DICOMVariableItem() / DICOMTransferSyntax(uid=_uid_to_bytes(ts_uid))
+        ts = DICOMVariableItem() / DICOMTransferSyntax(uid=_uid_to_bytes_raw(ts_uid))
         sub_items.append(ts)
 
     return DICOMVariableItem() / DICOMPresentationContextRQ(
@@ -2708,7 +2581,7 @@ def build_presentation_context_rq(context_id, abstract_syntax_uid, transfer_synt
     )
 
 
-def build_user_information(max_pdu_length=16384, implementation_class_uid=None,
+def build_user_information(max_pdu_length=16384, implementation_class_uid=IMPLEMENTATION_CLASS_UID,
                            implementation_version=None, user_identity=None,
                            roles=None):
     # type: (int, Optional[str], Optional[Union[str, bytes]], Optional[Any], Optional[Dict[str, Tuple[int, int]]]) -> Packet
@@ -2728,7 +2601,7 @@ def build_user_information(max_pdu_length=16384, implementation_class_uid=None,
     ]
 
     if implementation_class_uid:
-        uid = _uid_to_bytes(implementation_class_uid)
+        uid = _uid_to_bytes_raw(implementation_class_uid)
         sub_items.append(
             DICOMVariableItem() / DICOMImplementationClassUID(uid=uid)
         )
@@ -2739,7 +2612,8 @@ def build_user_information(max_pdu_length=16384, implementation_class_uid=None,
         else:
             ver_bytes = implementation_version.encode('ascii')
         sub_items.append(
-            DICOMVariableItem() / DICOMImplementationVersionName(name=ver_bytes)
+            DICOMVariableItem() / DICOMImplementationVersionName(
+                implementation_version_name=ver_bytes)
         )
 
     if user_identity is not None:
@@ -2752,7 +2626,7 @@ def build_user_information(max_pdu_length=16384, implementation_class_uid=None,
             scu_role, scp_role = role_pair
             sub_items.append(
                 DICOMVariableItem() / DICOMSCPSCURoleSelection(
-                    sop_class_uid=_uid_to_bytes(uid),
+                    sop_class_uid=_uid_to_bytes_raw(uid),
                     scu_role=int(scu_role),
                     scp_role=int(scp_role),
                 )

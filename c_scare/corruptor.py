@@ -68,7 +68,6 @@ class Override:
     raw_vr: Optional[bytes] = None
     # For undefined length sequences/items
     force_undefined_length: Optional[bool] = None
-    force_defined_length: Optional[bool] = None
 
 
 @dataclass
@@ -223,10 +222,19 @@ class Corruptor:
             ts = getattr(self._file_meta, 'TransferSyntaxUID', None)
             if ts:
                 self.transfer_syntax = str(ts)
-        
-        # Encoding properties
-        self.force_little_endian = getattr(self._pydicom_ds, 'is_little_endian', True)
-        self.force_implicit_vr = getattr(self._pydicom_ds, 'is_implicit_VR', False)
+
+        if self.transfer_syntax:
+            from pydicom.uid import UID
+            syntax = UID(self.transfer_syntax)
+            self.force_little_endian = syntax.is_little_endian is not False
+            self.force_implicit_vr = bool(syntax.is_implicit_VR)
+            return
+
+        implicit_vr, little_endian = self._pydicom_ds.original_encoding
+        self.force_implicit_vr = (
+            False if implicit_vr is None else bool(implicit_vr))
+        self.force_little_endian = (
+            True if little_endian is None else bool(little_endian))
     
     def _get_override(self, tag: int) -> Override:
         """Get or create override for tag."""
@@ -332,7 +340,6 @@ class Corruptor:
         """
         override = self._get_override(Tag(tag).as_int)
         override.force_undefined_length = undefined
-        override.force_defined_length = not undefined
         return self
     
     # =========================================================================
@@ -457,7 +464,36 @@ class Corruptor:
     # =========================================================================
     # Encoding - THE KEY PART
     # =========================================================================
-    
+
+    def _encode_value(self, value, vr: str, little_endian: bool) -> bytes:
+        """Encode a non-sequence value according to its effective VR."""
+        if value is None:
+            return b''
+        if isinstance(value, bytes):
+            return value
+        if vr in ('SS', 'US', 'SL', 'UL', 'FL', 'FD', 'SV', 'UV', 'AT'):
+            return self._encode_numeric(value, vr, little_endian)
+        if isinstance(value, str):
+            return value.encode('ascii', errors='replace')
+        if hasattr(value, 'encode'):
+            try:
+                return value.encode()
+            except Exception:
+                return str(value).encode('ascii', errors='replace')
+        if hasattr(value, '__iter__'):
+            parts = []
+            for item in value:
+                if isinstance(item, bytes):
+                    parts.append(item)
+                elif isinstance(item, str):
+                    parts.append(item.encode('ascii', errors='replace'))
+                elif hasattr(item, 'encode'):
+                    parts.append(item.encode())
+                else:
+                    parts.append(str(item).encode('ascii', errors='replace'))
+            return b'\\'.join(parts)
+        return str(value).encode('ascii', errors='replace')
+
     def _encode_pydicom_value(self, elem, little_endian: bool,
                               seq_path: str = '') -> bytes:
         """
@@ -471,49 +507,11 @@ class Corruptor:
         value = elem.value
         vr = elem.VR
 
-        # None or empty
-        if value is None:
-            return b''
-
-        # Already bytes
-        if isinstance(value, bytes):
-            return value
-
         # Sequence - handled separately
         if vr == 'SQ':
             return self._encode_sequence(elem, little_endian, seq_path)
-        
-        # Numeric types
-        if vr in ('SS', 'US', 'SL', 'UL', 'FL', 'FD', 'SV', 'UV', 'AT'):
-            return self._encode_numeric(value, vr, little_endian)
-        
-        # String types
-        if isinstance(value, str):
-            return value.encode('ascii', errors='replace')
-        
-        # PersonName
-        if hasattr(value, 'encode'):
-            try:
-                return value.encode()
-            except Exception:
-                return str(value).encode('ascii', errors='replace')
-        
-        # MultiValue
-        if hasattr(value, '__iter__') and not isinstance(value, (str, bytes)):
-            parts = []
-            for v in value:
-                if isinstance(v, bytes):
-                    parts.append(v)
-                elif isinstance(v, str):
-                    parts.append(v.encode('ascii', errors='replace'))
-                elif hasattr(v, 'encode'):
-                    parts.append(v.encode())
-                else:
-                    parts.append(str(v).encode('ascii', errors='replace'))
-            return b'\\'.join(parts)
-        
-        # Fallback
-        return str(value).encode('ascii', errors='replace')
+
+        return self._encode_value(value, vr, little_endian)
     
     def _encode_numeric(self, value, vr: str, little_endian: bool) -> bytes:
         """Encode numeric value(s)."""
@@ -528,7 +526,7 @@ class Corruptor:
         if vr not in formats:
             return str(value).encode('ascii')
         
-        fmt_char, size = formats[vr]
+        fmt_char, _size = formats[vr]
         endian = '<' if little_endian else '>'
         
         # Handle single value vs multiple
@@ -544,14 +542,19 @@ class Corruptor:
                 if isinstance(v, tuple):
                     result.write(struct.pack(endian + 'HH', v[0], v[1]))
                 else:
-                    result.write(struct.pack(endian + 'I', int(v)))
+                    tag_value = int(v)
+                    result.write(struct.pack(
+                        endian + 'HH',
+                        (tag_value >> 16) & 0xFFFF,
+                        tag_value & 0xFFFF))
             else:
                 result.write(struct.pack(endian + fmt_char, v))
         
         return result.getvalue()
     
     def _encode_sequence(self, elem, little_endian: bool,
-                         seq_path: str = '') -> bytes:
+                         seq_path: str = '', implicit_vr: Optional[bool] = None,
+                         undefined_length: bool = True) -> bytes:
         """Encode a sequence element's value.
 
         ``seq_path`` is the sequence element's override-path prefix (e.g.
@@ -570,7 +573,7 @@ class Corruptor:
             # Encode item contents, threading the path so overrides match
             item_prefix = f"{seq_path}[{index}]." if seq_path else ''
             item_bytes = self._encode_dataset_recursive(
-                item, little_endian, item_prefix)
+                item, little_endian, item_prefix, implicit_vr)
 
             # For now, use undefined length
             bio.write(b'\xFF\xFF\xFF\xFF')
@@ -584,19 +587,22 @@ class Corruptor:
             bio.write(b'\x00\x00\x00\x00')
         
         # Sequence delimitation
-        if little_endian:
-            bio.write(b'\xFE\xFF\xDD\xE0')
-        else:
-            bio.write(b'\xFF\xFE\xDD\xE0')
-        bio.write(b'\x00\x00\x00\x00')
+        if undefined_length:
+            if little_endian:
+                bio.write(b'\xFE\xFF\xDD\xE0')
+            else:
+                bio.write(b'\xFF\xFE\xE0\xDD')
+            bio.write(b'\x00\x00\x00\x00')
         
         return bio.getvalue()
     
     def _encode_dataset_recursive(self, ds, little_endian: bool,
-                                  path_prefix: str = '') -> bytes:
+                                  path_prefix: str = '',
+                                  implicit_vr: Optional[bool] = None) -> bytes:
         """Encode a nested dataset (sequence item)."""
         bio = BytesIO()
-        implicit_vr = self.force_implicit_vr or False
+        if implicit_vr is None:
+            implicit_vr = self.force_implicit_vr or False
 
         for elem in ds:
             tag_int = (elem.tag.group << 16) | elem.tag.element
@@ -629,7 +635,6 @@ class Corruptor:
             raw_tag=seq_override.raw_tag or override.raw_tag,
             raw_vr=seq_override.raw_vr or override.raw_vr,
             force_undefined_length=override.force_undefined_length,
-            force_defined_length=override.force_defined_length,
         )
         
         bio = BytesIO()
@@ -648,13 +653,12 @@ class Corruptor:
         if effective_override.raw_value is not None:
             val_bytes = effective_override.raw_value
         elif effective_override.value is not None:
-            # Encode the override value
-            if isinstance(effective_override.value, bytes):
-                val_bytes = effective_override.value
-            elif isinstance(effective_override.value, str):
-                val_bytes = effective_override.value.encode('ascii', errors='replace')
-            else:
-                val_bytes = str(effective_override.value).encode('ascii', errors='replace')
+            val_bytes = self._encode_value(
+                effective_override.value, vr, little_endian)
+        elif elem.VR == 'SQ':
+            val_bytes = self._encode_sequence(
+                elem, little_endian, current_path, implicit_vr,
+                undefined_length=effective_override.force_undefined_length is not False)
         else:
             # Encode the original pydicom value; pass this element's path so a
             # sequence threads it to nested items for override matching.
@@ -666,7 +670,11 @@ class Corruptor:
         # === LENGTH ===
         if effective_override.length is not None:
             length = effective_override.length
-        elif effective_override.force_undefined_length:
+        elif (effective_override.force_undefined_length
+              or (elem.VR == 'SQ'
+                  and effective_override.force_undefined_length is not False
+                  and effective_override.value is None
+                  and effective_override.raw_value is None)):
             length = 0xFFFFFFFF
         else:
             length = len(val_bytes)
@@ -686,6 +694,7 @@ class Corruptor:
     def _encode_element_from_ours(self, elem: Element,
                                    implicit_vr: bool, little_endian: bool) -> bytes:
         """Encode one of our Element objects with overrides."""
+        elem = elem.clone()
         override = self._overrides.get(elem.tag.as_int, Override())
         
         # Apply overrides to element
@@ -833,11 +842,15 @@ class Corruptor:
             Complete DICOM file bytes
         """
         from .file import DicomFile
+        from pydicom.uid import UID
         
         ts = transfer_syntax or self.transfer_syntax or '1.2.840.10008.1.2.1'
-        implicit_vr = ts == '1.2.840.10008.1.2'
+        syntax = UID(ts)
+        implicit_vr = bool(syntax.is_implicit_VR)
+        little_endian = syntax.is_little_endian is not False
         
-        dataset_bytes = self.encode(implicit_vr=implicit_vr)
+        dataset_bytes = self.encode(
+            implicit_vr=implicit_vr, little_endian=little_endian)
         
         if not include_meta:
             return dataset_bytes

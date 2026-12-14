@@ -27,11 +27,11 @@ PORT="${3:-11112}"
 
 [[ -f "${SEED}" ]] || { echo "[replay] seed not found: ${SEED}"; exit 1; }
 
-# shellcheck disable=SC1091
-source "${REPO_ROOT}/scripts/install_afl.sh"
-
-REPLAY="${AFL_PATH}/aflnet-replay"
-[[ -x "${REPLAY}" ]] || { echo "[replay] aflnet-replay missing"; exit 1; }
-
 echo "[replay] sending $(wc -c <"${SEED}") bytes from ${SEED} to ${HOST}:${PORT}"
-"${REPLAY}" "${SEED}" DICOM "${PORT}" "${HOST}"
+FORMAT_ARGS=()
+if [[ "$(basename "$(dirname "${SEED}")")" == replayable-* ]]; then
+    FORMAT_ARGS+=(--replayable)
+fi
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+exec python3 -m c_scare greybox replay "${SEED}" \
+    --host "${HOST}" --port "${PORT}" "${FORMAT_ARGS[@]}"
