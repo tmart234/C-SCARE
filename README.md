@@ -14,7 +14,7 @@ the requesting peer also receives objects as a Storage SCP.
 |                       | **Pentest workflows** | **DAST** (black-box) | **Fuzzing** (grey-box) |
 |-----------------------|-----------------------|----------------------|------------------------|
 | **What it does**      | Establish association state, inspect negotiation, and exercise query/retrieve | Deliver crafted payloads and observe target behavior | Explore instrumented targets with coverage-guided mutation |
-| **Quantified**        | **5** workflows (W1–W5) | **11** attack categories · **274** payloads · **42** CVEs reproduced (DCMTK, GDCM, Orthanc, pydicom, dcm4che) | **6** targets · **2** engines · **3** sanitizers |
+| **Quantified**        | **5** workflows (W1–W5) | **11** attack categories · **280** payloads · **45** CVEs reproduced (DCMTK, GDCM, Orthanc, pydicom, dcm4che) | **6** targets · **2** engines · **3** sanitizers |
 | **Examples**          | AE-title discovery, User Identity checks, C-FIND, C-GET, C-MOVE | Parser, protocol, negotiation, memory, traversal, injection, CVE and regression cases | AFL++ file/parser targets, AFLNet stateful network targets, QEMU, SAND |
 | **Targets**           | SCP and SCU | SCP (server) and SCU (client, via rogue server) | SCP (file/parser/network) and SCU (experimental) |
 | **Instrumentation**   | Not required | Not required; optional target-process and sanitizer monitoring | Compile-time instrumentation or supported QEMU binary instrumentation |

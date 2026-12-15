@@ -45,6 +45,8 @@ reference SCP/SCU for DAST.
 | CVE-2025-14607 | `DcmByteString::makeDicomByteString` | memory corruption | **catalog** `cve_2025_14607_bytestring_corruption` |
 | CVE-2026-5663 | storescp `--exec-on-reception` | OS command injection | **catalog** `CommandInjectionAttacks` |
 | CVE-2026-10528 | `DcmItem::read` (Orthanc/DCMTK) | stack overflow | **catalog** `cve_2026_10528_dcmitem_read_stack` (structural trigger) |
+| CVE-2026-44031 | `DcmSequenceOfItems::read` (unbounded sequence nesting) | uncontrolled recursion | **catalog** `cve_2026_44031_dcmtk_sequence_nesting_depth` (3 structural variants; fix adds `DCMTK_MAX_SEQUENCE_NESTING`) |
+| CVE-2026-133168 | `togglePlanarConfiguration8/16` (djcodece.cc, true-lossless JPEG) | heap buffer overflow (`r*rows` stride must be `r*columns`) | **catalog** `cve_2026_133168_dcmtk_true_lossless_planar_toggle` (non-square PlanarConfiguration=1, `.57`/`.70`) |
 | CVE-2025-9732 | `diybrpxt.h` (YBR pixel) | memory corruption | **pixel-seed** `pixel_ybr_full_planar1_undersize` |
 | CVE-2025-25474 | `diinpxt.h` (dcmimgle input pixel) | buffer overflow | **pixel-seed** `pixel_diinpxt_bits_mismatch` |
 | CVE-2025-25475 | `dcrleccd.cc` (RLE decoder) | NULL deref | **pixel-seed** `pixel_rle_bad_header` |
@@ -60,6 +62,7 @@ target (query/retrieve/storage traffic, no single malformed file):
 | CVE-2021-41690 | dcmqrdb (memory free) | improper free / DoS | **net-track** C-FIND/C-MOVE |
 | CVE-2025-14841 | `startFindRequest` / `startMoveRequest` | memory corruption | **net-track** C-FIND/C-MOVE |
 | CVE-2026-10194 | `deleteOldestImages` (quota cleanup) | memory corruption | **net-track** storage → quota eviction |
+| CVE-2026-125130 | storage service N-DELETE path (ICSMA-26-335-02) | missing authorization (CWE-862) | **catalog** `cve_2026_125130_dcmtk_unauthenticated_instance_delete` (N-DELETE-RQ over unauthenticated association) |
 | CVE-2020-36855 | `parseQuota` (dcmqrscp config) | stack overflow | **config** `cve_2020_36855_*` |
 | CVE-2022-4981 | `readPeerList` (dcmqrscp config) | NULL deref | **config** `cve_2022_4981_*` |
 

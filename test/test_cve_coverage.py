@@ -38,6 +38,8 @@ EXPECTED_CVES = {
     # OFFIS DCMTK Toolkit 3.7.0 advisory, ICSMA-26-181-01
     'CVE-2026-50003', 'CVE-2026-50254', 'CVE-2026-35505', 'CVE-2026-52868',
     'CVE-2026-44628',
+    # DCMTK 3.7.x follow-ups (ICSMA-26-335-02 + standalone CVE records)
+    'CVE-2026-125130', 'CVE-2026-44031', 'CVE-2026-133168',
 }
 
 
