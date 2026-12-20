@@ -29,4 +29,8 @@ Homepage = "https://github.com/tmart234/C-SCARE"
 c-scare = "c_scare.runner:main"
 
 [tool.setuptools]
-packages = ["c_scare"]
+packages = ["c_scare", "c_scare.attacks", "c_scare.attacks_data"]
+
+[tool.setuptools.package-data]
+"c_scare.attacks" = ["README.md"]
+"c_scare.attacks_data" = ["*.b64z", "*.json"]

@@ -16,7 +16,7 @@ The `c_scare` package. See the [project README](../README.md) for an overview an
 | `client.py` | `DICOMSession` — stateful SCU client (association + DIMSE), delegating stream transport to `dul.DICOMSocket`; plus the A-ASSOCIATE-RJ recon helpers `classify_reject` / `reject_is_called_aet_unrecognized` |
 | `server.py` | `RawSCP` rogue server for fuzzing clients (SCU) |
 | `results.py` | Shared `AttackResult`/`AttackVerdict` model plus console and SARIF rendering |
-| `attacks.py` | Static attack catalog + seed generators — byte attacks expose `AttackResult`; `FileSetAttacks` exposes multi-file media recipes |
+| `attacks/` | Static attack catalog + seed generators (one submodule per attack class, re-exported by `attacks/__init__.py`; see `attacks/README.md`) — byte attacks expose `AttackResult`; `FileSetAttacks` exposes multi-file media recipes |
 | `workflows.py` | SCU-side attack workflows (issuer) — `ae_brute()`, `cred_brute()`, `build_query()`; query/retrieve flows (`c_find`/`c_get`/`c_move`) live on `DICOMSession` |
 | `responders.py` | SCP-side workflow responders (exercise an SCU client) — `accept_association()`, DIMSE RSP builders, `WorkflowResponder` |
 | `deliver.py` | Black-box delivery — `send_pdu()`, `send_sequence()`, `send_cstore()` (optional `user_identity=` to authenticate first). Responses use `dul.read_dul_pdu()` so exactly one bounded PDU comes back, and every connection is torn down with an A-ABORT rather than a bare close |
