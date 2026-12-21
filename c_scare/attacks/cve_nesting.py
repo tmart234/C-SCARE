@@ -285,6 +285,7 @@ class _CVEAttacksNesting:
         yield from cls.cve_2022_2121_null_deref()
         yield from cls.cve_2025_14607_bytestring_corruption()
         yield from cls.cve_2024_47796_determine_minmax_oob()
+        yield from cls.cve_2024_52333_determine_minmax_oob()
         yield from cls.cve_2015_8979_dul_string_overflow()
         # GDCM codec CVEs (Talos) — crafted-.dcm pixel/codec triggers.
         yield from cls.cve_2024_22391_gdcm_lut_setlut()

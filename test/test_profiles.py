@@ -24,6 +24,7 @@ HARNESS = os.path.join(REPO_ROOT, 'fuzz', 'harness')
 
 EXPECTED = {
     'file', 'parse', 'net-storescp', 'net-dcmrecv', 'net-dcmqrscp', 'scu',
+    'xml2dcm', 'json2dcm', 'dcmgpdir', 'dcmj2pnm',
 }
 
 EXPECTED_TARGETS = {
@@ -33,6 +34,10 @@ EXPECTED_TARGETS = {
     'net-dcmrecv': 'fuzz_dcmrecv.sh',
     'net-dcmqrscp': 'fuzz_dcmqrscp.sh',
     'scu': 'fuzz_scu.sh',
+    'xml2dcm': 'fuzz_file.sh',
+    'json2dcm': 'fuzz_file.sh',
+    'dcmgpdir': 'fuzz_file.sh',
+    'dcmj2pnm': 'fuzz_file.sh',
 }
 
 

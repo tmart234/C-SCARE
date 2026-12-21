@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# SCP grey-box, file path (AFL++) — dcmj2pnm JPEG image pipeline.
+# Covers the bundled IJG JPEG Huffman-decoder OOB class (CVE-2026-44038,
+# CVE-2024-27628) and the JPEG-LS/RLE pixel-seed families.
+schema: 1
+name: dcmj2pnm
+engine: aflpp
+kind: file
+harness: fuzz_file.sh
+
+binary: dcmj2pnm
+build_subdir: build-llvm
+port: null
+
+input:
+  mode: file
+  placeholder: "@@"
+
+seeds:
+  dir: "{{REPO_ROOT}}/fuzz/seeds/dcmj2pnm"
+  glob: "*"
+  generators:
+    - "python3 {{REPO_ROOT}}/fuzz/harness/gen_pixel_seeds.py dcmj2pnm"
+
+dictionary:
+  path: "{{REPO_ROOT}}/fuzz/dict/dicom.dict"
+  generator: "python3 {{REPO_ROOT}}/fuzz/harness/build_dict.py"
+
+output:
+  dir: "{{REPO_ROOT}}/fuzz/out/dcmj2pnm"
+  storage_dir: null
+
+env:
+  ASAN_OPTIONS: "abort_on_error=1:symbolize=0:detect_leaks=0:halt_on_error=1"
+  DCMDICTPATH: "{{REPO_ROOT}}/fuzz/dcmtk/dcmdata/data/dicom.dic"
+  AFL_SKIP_CPUFREQ: "1"
+  AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: "1"
+
+sand:
+  enabled: true
+
+argv:
+  - "@@"
+  - "/tmp/cscare-fuzz-out.pnm"
+
+triage:
+  mode: file-arg
+  server_argv: null

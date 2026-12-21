@@ -175,5 +175,7 @@ fuzz/configs/dcmqrscp.cfg.cov
 fuzz/seeds/**/*.dcm
 fuzz/seeds/**/*.raw
 fuzz/seeds/**/*.bin
+fuzz/seeds/**/*.xml
+fuzz/seeds/**/*.json
 fuzz/seeds/**/SEED.txt
 fuzz/seeds/**/PIXEL_SEED.txt

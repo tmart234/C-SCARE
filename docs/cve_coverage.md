@@ -13,6 +13,10 @@ Status legend:
 - **pixel-seed** — a grey-box seed from `fuzz/harness/gen_pixel_seeds.py` that
   steers the codec/image pipeline.
 - **file-seed** — a grey-box seed from `fuzz/harness/gen_file_seeds.py`.
+- **markup-seed** — a DICOM XML/JSON seed from `fuzz/harness/gen_markup_seeds.py`
+  (xml2dcm / json2dcm targets).
+- **dicomdir-seed** — a DICOMDIR seed from `fuzz/harness/gen_dicomdir_seeds.py`
+  (dcmgpdir target).
 - **config** — a malformed `dcmqrscp` config under `fuzz/configs/malformed/`.
 - **net-track** — reached at runtime by driving the instrumented `dcmqrscp`
   over the AFLNet `net-dcmqrscp` target, not a static file payload.
@@ -27,7 +31,8 @@ target or the grey-box mutator to finish.
 
 ## DCMTK (OFFIS)
 
-DCMTK backs the grey-box `file` / `parse` / `net-*` fuzz targets and is the
+DCMTK backs the grey-box `file` / `parse` / `net-*` fuzz targets plus the
+`xml2dcm` / `json2dcm` / `dcmgpdir` / `dcmj2pnm` file targets, and is the
 reference SCP/SCU for DAST.
 
 | CVE | Component / function | Class | Vector |
@@ -51,6 +56,21 @@ reference SCP/SCU for DAST.
 | CVE-2025-25474 | `diinpxt.h` (dcmimgle input pixel) | buffer overflow | **pixel-seed** `pixel_diinpxt_bits_mismatch` |
 | CVE-2025-25475 | `dcrleccd.cc` (RLE decoder) | NULL deref | **pixel-seed** `pixel_rle_bad_header` |
 | CVE-2025-2357 | `dcmjpls` (JPEG-LS decoder) | memory corruption | **pixel-seed** `pixel_jpegls_truncated` |
+| CVE-2024-52333 | `determineMinMax` (dcmimgle) | OOB write | **catalog** `cve_2024_52333_determine_minmax_oob` (sibling of CVE-2024-47796) |
+| CVE-2026-97059 | `ConcatenationLoader` | heap over-read | **pixel-seed** `_concatenation_frames_overrun` |
+| CVE-2026-133167 | `DJCodecEncoder::encodeTrueLossless` (djcodece.cc) | integer overflow → heap OOB read | **pixel-seed** `_jpeglossless_true_lossless_huge_geometry` (sibling of CVE-2026-133168) |
+| CVE-2026-44038 | bundled IJG JPEG Huffman decoder (`extend_test[]`/`extend_offset[]`) | global OOB read | **pixel-seed** `_jpeg_baseline_huffman_category_overrun` + **dcmj2pnm** file target |
+| CVE-2026-44034 | RLE `decodeFrame` (<64-byte fragment) | OOB access | **pixel-seed** `_rle_short_fragment` |
+| CVE-2024-27628 | `EctEnhancedCT` | buffer overflow | **dcmj2pnm** file target (pixel-seed family) |
+| CVE-2026-44036 | `xml2dcm` / `XMLNode::ParseXMLElement` | uncontrolled recursion | **xml2dcm** file target + **markup-seed** nested-SQ corpus |
+| CVE-2026-44037 | DICOM JSON reader | uncontrolled recursion | **json2dcm** file target + **markup-seed** nested-SQ corpus |
+| CVE-2026-44035 | `dcmgpdir` `moveRecordToTree` | uncontrolled recursion | **dcmgpdir** file target + **dicomdir-seed** nested-record corpus |
+| CVE-2026-125131 | association User-Identity items (`DcmAssociationConfiguration`) | memory leak | **catalog** `duplicate_user_identity_items` (negotiation.py) |
+| CVE-2026-50003 | C-GET bit-preserving storage path traversal | path traversal (SCP) | **catalog** `cve_2026_50003_cget_bit_preserving_path_traversal` |
+| CVE-2026-50254 | storescp association handling | memory leak / DoS | **catalog** `cve_2026_50254_storescp_association_leak` |
+| CVE-2026-35505 | association request cleanup | memory leak / DoS | **catalog** `cve_2026_35505_association_request_leak` |
+| CVE-2026-52868 | wlmscpfs worklist query | path traversal | **catalog** `cve_2026_52868_worklist_directory_escape` |
+| CVE-2026-44628 | wlmscpfs worklist C-FIND | type confusion / crash | **catalog** `cve_2026_44628_worklist_type_confusion` |
 
 DCMTK server-logic CVEs reached at runtime over the AFLNet `net-dcmqrscp`
 target (query/retrieve/storage traffic, no single malformed file):
@@ -65,6 +85,10 @@ target (query/retrieve/storage traffic, no single malformed file):
 | CVE-2026-125130 | storage service N-DELETE path (ICSMA-26-335-02) | missing authorization (CWE-862) | **catalog** `cve_2026_125130_dcmtk_unauthenticated_instance_delete` (N-DELETE-RQ over unauthenticated association) |
 | CVE-2020-36855 | `parseQuota` (dcmqrscp config) | stack overflow | **config** `cve_2020_36855_*` |
 | CVE-2022-4981 | `readPeerList` (dcmqrscp config) | NULL deref | **config** `cve_2022_4981_*` |
+| CVE-2026-126500 | quota eviction prefix comparison | improper deletion of index records | **net-track** `net-dcmqrscp` cstore flow + **config** `cve_2026_126500_quota_eviction.cfg` (runtime trigger) |
+
+Note: a dedicated standards-conformance coverage map (`docs/standard_coverage.md`)
+is not yet present; this file is the single CVE map.
 
 ## GDCM (Grassroots DICOM)
 

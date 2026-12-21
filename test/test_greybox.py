@@ -109,7 +109,7 @@ def _make_afl_out(tmp_path, layout='afl'):
 
 def test_targets_match_campaign_script():
     assert set(greybox.TARGETS) == {
-        'file', 'parse',
+        'file', 'parse', 'xml2dcm', 'json2dcm', 'dcmgpdir', 'dcmj2pnm',
         'net-storescp', 'net-dcmrecv', 'net-dcmqrscp', 'scu',
     }
 

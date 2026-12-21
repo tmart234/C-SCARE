@@ -80,6 +80,20 @@ flows:
       priority: 0x0000
       dataset:
         kind: qr-study-identifier
+  # C-STORE drives the storage service + quota-eviction path (the
+  # deleteOldestImages / quota-cleanup family, e.g. CVE-2026-10194 and
+  # the quota-eviction prefix-comparison CVE-2026-126500). The dataset
+  # kind is serialized by seed_serializer._cstore_dataset from the
+  # affected SOP instance UID below.
+  - name: cstore
+    dimse: C_STORE_RQ
+    abstract_syntax: CT_IMAGE_STORAGE_SOP_CLASS_UID
+    transfer_syntaxes: [DEFAULT_TRANSFER_SYNTAX_UID]
+    dimse_kwargs:
+      affected_sop_instance_uid: "1.2.826.0.1.3680043.10.543.1.1"
+      priority: 0x0000
+      dataset:
+        kind: cstore-image
 
 argv:
   - "-c"

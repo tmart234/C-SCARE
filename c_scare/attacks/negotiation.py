@@ -297,6 +297,10 @@ class NegotiationAttacks:
         PS3.7 D.3.3.7 allows one. Which one a target binds decides whose
         identity the association runs as, so a target that keeps the first for
         authorization but the last for logging is auditing the wrong principal.
+
+        Targeted reproduction of CVE-2026-125131 (CVSS 4.0 6.9): duplicate
+        User-Identity sub-items in a single A-ASSOCIATE-RQ cause a pre-
+        association memory leak in DCMTK's association-request handling.
         """
         first = _user_identity_bytes(USER_IDENTITY_USERNAME, b'lowpriv')
         second = _user_identity_bytes(USER_IDENTITY_USERNAME, b'admin')
@@ -313,7 +317,10 @@ class NegotiationAttacks:
             metadata=_negotiation_metadata(
                 'user-identity-duplication', _ITEM_USER_IDENTITY_RQ,
                 identities=['lowpriv', 'admin'],
-                bug_class='duplicate-item-precedence'),
+                cve='CVE-2026-125131', product='DCMTK',
+                bug_class='memory-leak',
+                target_func='DcmAssociationConfiguration / ASC_Association '
+                            'request parsing'),
         )
 
     @staticmethod

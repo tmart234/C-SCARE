@@ -85,6 +85,10 @@ Targeted (metadata['cve']):
                       true-lossless frames
     CVE-2026-125130 - DCMTK storage service: unauthenticated N-DELETE
                       (no authorization check since >= 3.5.4)
+    CVE-2026-125131 - DCMTK: duplicate User-Identity sub-items in one
+                      A-ASSOCIATE-RQ -> pre-association memory leak
+    CVE-2024-52333  - DCMTK determineMinMax improper array index -> OOB write
+                      (sibling of CVE-2024-47796)
     CVE-2026-3650   - GDCM memory-leak DoS via non-standard VR in file meta
     CVE-2026-5437   - Orthanc DicomStreamReader meta-header OOB read
                       (sibling CVE-2026-5442; batch CVE-2026-5437..5445)
